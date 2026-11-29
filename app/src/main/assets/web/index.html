@@ -7,8 +7,9 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <!-- Fondo ilustrado navideño + nieve y luces en vivo -->
+  <!-- Fondo ilustrado navideño + Estudio 3D WebGL (Three.js) + nieve en vivo -->
   <div class="bg-image" aria-hidden="true"></div>
+  <canvas id="studio3dCanvas" class="studio3d-canvas" aria-hidden="true"></canvas>
   <canvas id="snowCanvas" class="fx-canvas fx-snow" aria-hidden="true"></canvas>
 
   <!-- Toast flotante festivo para Premio del Rey / Truco del Haba / Online -->
@@ -23,16 +24,33 @@
     </div>
   </div>
 
+  <!-- PANTALLA INTRO: BIENVENIDA CINEMATOGRÁFICA DE GALA -->
+  <section id="screenIntro" class="screen screen-intro active" role="button" tabindex="0" aria-label="Entrar a Roscón de Reyes">
+    <div class="intro-vignette" aria-hidden="true"></div>
+    <div class="intro-wrap">
+      <div class="intro-studio-tag">NEWBIE STUDIO PRO &middot; EDICIÓN GALA</div>
+      <div class="intro-hero">
+        <div class="intro-orbit-ring"></div>
+        <div class="intro-orbit-ring intro-orbit-ring-2"></div>
+        <div class="intro-glow"></div>
+        <img src="roscon_cake.webp" alt="Roscón de Reyes" class="intro-cake" />
+        <div class="intro-crown">👑</div>
+      </div>
+      <h1 class="intro-title">ROSCÓN DE REYES</h1>
+      <p class="intro-sub">El gran rosco navideño de palabras</p>
+      <div class="intro-enter-pill">TOCA PARA ENTRAR ✨</div>
+    </div>
+  </section>
+
   <!-- PANTALLA 0: BIENVENIDA ALEGRE Y VISTOSA -->
-  <main id="screenWelcome" class="screen screen-welcome active">
+  <main id="screenWelcome" class="screen screen-welcome">
     <div class="welcome-topbar">
       <div class="welcome-top-left">
         <button type="button" id="btnMusicToggle" class="top-pill">🎵 Música: Sí</button>
-        <button type="button" class="top-pill js-next-song-btn" title="Siguiente Villancico Rock">⏭️</button>
       </div>
       <div class="welcome-top-right">
-        <button type="button" id="btnOpenDailyGift" class="top-pill top-pill-gold" title="Regalo Diario">🎁</button>
-        <button type="button" id="btnOpenLeaderboard" class="top-pill">🏆</button>
+        <button type="button" id="btnOpenDailyGift" class="top-pill top-pill-gold" title="Regalo Diario">🎁 Regalo</button>
+        <button type="button" id="btnOpenLeaderboard" class="top-pill" title="Top Mundial">🏆 Top</button>
         <button type="button" id="btnOpenVip" class="vip-pill">👑 VIP</button>
       </div>
     </div>
@@ -51,7 +69,7 @@
       </div>
 
       <button type="button" id="btnWelcomeEnter" class="cta-welcome">
-        <span>ELIGE TU TEMÁTICA</span>
+        <span>JUGAR</span>
         <span class="cta-welcome-arrow">➜</span>
       </button>
 
@@ -61,17 +79,10 @@
         <span id="dailyStreakBadge" class="daily-streak-badge hidden">0d</span>
       </button>
 
-      <div class="welcome-chips">
-        <span class="welcome-chip">🎤 Auto-Micro</span>
-        <span class="welcome-chip">🎄 6 Temáticas + Infantil</span>
-        <span class="welcome-chip">🌍 Online 1 vs 1</span>
-        <span class="welcome-chip">👤 Juego en Solitario</span>
-      </div>
-
       <div class="welcome-surprises">
-        <span>👑 3 Reyes Magos <strong>(Melchor, Gaspar y Baltasar)</strong></span>
+        <span>👑 Figurita del Rey <strong>(+500 pts)</strong></span>
         <span class="welcome-dot">·</span>
-        <span>🫘 3 Habas</span>
+        <span>🫘 El Haba <strong>(-500 pts)</strong></span>
       </div>
 
       <button type="button" id="btnOpenMedals" class="rank-bar-btn">
@@ -116,14 +127,16 @@
         <div class="hero-center-badge">A-Z</div>
       </div>
 
-      <div class="pill-badge">ESPECIAL NAVIDAD &middot; 1 O 2 JUGADORES</div>
+      <div class="pill-badge">ESPECIAL NAVIDAD &middot; DE 1 A 4 JUGADORES</div>
       <h1 class="hero-title">ROSCÓN DE REYES</h1>
 
       <section class="glass-card setup-card">
         <div class="section-label">JUGADORES</div>
-        <div class="choice-row" id="playerCountRow">
-          <button type="button" class="choice-btn active" data-players="1">1 Jugador</button>
-          <button type="button" class="choice-btn" data-players="2">2 Jugadores</button>
+        <div class="choice-row choice-row-4" id="playerCountRow">
+          <button type="button" class="choice-btn active" data-players="1">👤 1</button>
+          <button type="button" class="choice-btn" data-players="2">👥 2</button>
+          <button type="button" class="choice-btn" data-players="3">👨‍👩‍👧 3</button>
+          <button type="button" class="choice-btn" data-players="4">🎉 4 Fiesta</button>
         </div>
 
         <div id="twoPlayerModeWrap" class="hidden">
@@ -138,13 +151,26 @@
           </div>
         </div>
 
+        <div id="partyNamesWrap" class="party-names-wrap hidden">
+          <div class="section-label">NOMBRES DE LA FAMILIA / FIESTA</div>
+          <div id="partyNamesGrid" class="party-names-grid">
+            <input type="text" class="online-input party-name-input" data-pidx="0" maxlength="14" placeholder="Ej. Abuela" autocomplete="off" />
+            <input type="text" class="online-input party-name-input" data-pidx="1" maxlength="14" placeholder="Ej. Papá" autocomplete="off" />
+            <input type="text" class="online-input party-name-input" data-pidx="2" maxlength="14" placeholder="Ej. Mamá" autocomplete="off" />
+            <input type="text" class="online-input party-name-input" data-pidx="3" maxlength="14" placeholder="Ej. Luis" autocomplete="off" />
+          </div>
+        </div>
+
         <div class="section-label">NIVEL DE DIFICULTAD</div>
-        <div class="choice-row choice-row-3" id="difficultyRow">
+        <div class="choice-row choice-row-2x2" id="difficultyRow">
           <button type="button" class="choice-btn active" data-diff="facil">
             <strong>Fácil</strong><span>Sin reloj · 4 pistas</span>
           </button>
           <button type="button" class="choice-btn" data-diff="dificil">
             <strong>Difícil</strong><span>3:00 min · 2 pistas</span>
+          </button>
+          <button type="button" class="choice-btn choice-btn-express" data-diff="expres">
+            <strong>⏱️ Exprés 60s</strong><span>1 min · Récord</span>
           </button>
           <button type="button" class="choice-btn choice-btn-sudden" data-diff="subita">
             <strong>⚡ Súbita</strong><span>15s · Sin fallos</span>
@@ -219,6 +245,8 @@
         <span id="habaHudChip" class="haba-hud-chip">🫘 Haba 0/1</span>
       </div>
 
+      <div id="comboBanner" class="combo-banner hidden" aria-live="polite">🔥 ¡RACHA ×3!</div>
+
       <div class="wheel-stage" id="wheelStage">
         <div class="wheel-halo"></div>
         <div class="fairy-ring wheel-fairy-ring" id="wheelFairyRing"></div>
@@ -257,7 +285,7 @@
             <span id="voiceEqBars" class="voice-eq-bars hidden" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
             <span id="btnVoiceLabel">🎤 HABLAR</span>
           </button>
-          <button type="button" id="btnPassQuick" class="btn-pass-quick" title="Pasapalabra">
+          <button type="button" id="btnPassQuick" class="btn-pass-quick" title="Paso">
             ⏭ PASAR
           </button>
         </div>
@@ -272,7 +300,6 @@
           <button type="button" id="btnHint" class="btn-hint">💡 Pista (4)</button>
           <button type="button" id="btnAutoMic" class="btn-tool-pill" title="Escucha automática al terminar la locución">🎙️ Auto: No</button>
           <button type="button" id="btnMusicInGame" class="btn-tool-pill active" title="Música navideña de fondo">🎵</button>
-          <button type="button" class="btn-tool-pill js-next-song-btn" title="Siguiente Villancico Rock">⏭️</button>
           <button type="button" id="btnToggleType" class="btn-tool-pill" title="Mostrar teclado">⌨️</button>
         </div>
       </section>
@@ -293,20 +320,21 @@
 
       <div id="summaryRanking" class="summary-ranking"></div>
 
-      <div class="share-card-box">
-        <canvas id="victoryCardCanvas" width="720" height="860" class="victory-card-preview"></canvas>
-        <button type="button" id="btnShareVictory" class="btn-share-victory">
-          📤 Compartir Tarjeta de Victoria
-        </button>
-      </div>
-
       <div class="summary-actions">
         <button type="button" id="btnPlayAgain" class="cta-gold">Jugar otra vez</button>
         <button type="button" id="btnBackMenu" class="btn-secondary">Menú</button>
       </div>
 
       <div class="section-label">REPASO COMPLETO DEL ROSCÓN</div>
+      <div id="summaryReviewStats" class="review-stats-bar"></div>
       <div id="summaryReview" class="summary-review"></div>
+
+      <div class="share-card-box" style="margin-top:16px;">
+        <canvas id="victoryCardCanvas" width="720" height="860" class="victory-card-preview"></canvas>
+        <button type="button" id="btnShareVictory" class="btn-share-victory">
+          📤 Compartir Tarjeta de Victoria
+        </button>
+      </div>
     </div>
   </main>
 
@@ -359,12 +387,12 @@
     <div class="modal-panel haba-panel">
       <div class="vip-big-crown">🫘</div>
       <h3 class="modal-heading">¡CUIDADO, EL HABA!</h3>
-      <p class="modal-sub">Te ha salido el Haba (-75 puntos). ¿Quieres bloquearla con el Escudo Real?</p>
+      <p class="modal-sub">Te ha salido el Haba (-500 puntos). ¿Quieres bloquearla con el Escudo Real?</p>
       <button type="button" id="btnWatchHabaShield" class="cta-reward-video">
         🎬 Activar Escudo Gratis (Vídeo corto)
       </button>
       <button type="button" id="btnAcceptHaba" class="btn-secondary full-btn" style="margin-top:8px;">
-        Aceptar el Haba (-75 pts)
+        Aceptar el Haba (-500 pts)
       </button>
     </div>
   </div>
@@ -375,10 +403,7 @@
       <div class="vip-big-crown">🔄</div>
       <h3 id="secondChanceTitle" class="modal-heading">¡CASI! ¿OTRA OPORTUNIDAD?</h3>
       <p id="secondChanceSub" class="modal-sub">Salva esta letra viendo un anuncio corto:</p>
-      <button type="button" id="btnRetrySameAd" class="cta-reward-video">
-        🎬 Repetir esta misma pregunta
-      </button>
-      <button type="button" id="btnRetrySwapAd" class="cta-reward-video cta-reward-alt" style="margin-top:8px;">
+      <button type="button" id="btnRetrySwapAd" class="cta-reward-video">
         🎬 Cambiar por otra pregunta de esta letra
       </button>
       <button type="button" id="btnAcceptWrong" class="btn-secondary full-btn" style="margin-top:8px;">
@@ -395,6 +420,10 @@
       <h3 id="medalsRankTitle" class="modal-heading">🥖 Aprendiz de Pastelero</h3>
       <p id="medalsRankSub" class="modal-sub">0 aciertos totales · Récord Súbita: 0</p>
       <div class="rank-xp-track"><div id="rankXpFill" class="rank-xp-fill"></div></div>
+      <div class="skins-section">
+        <div class="skins-section-title">🎨 ESTILOS DE PLATÓ DESBLOQUEABLES</div>
+        <div id="skinsGrid" class="skins-grid"></div>
+      </div>
       <div id="medalsGrid" class="medals-grid"></div>
     </div>
   </div>
@@ -409,12 +438,51 @@
       <p id="dailyGiftSub" class="modal-sub">Vuelve cada día para sumar pistas y escudos gratis</p>
       <div id="dailyGiftGrid" class="gift-days-grid"></div>
       <button type="button" id="btnClaimDailyGift" class="cta-gold">¡ABRIR REGALO DE HOY! 🎁</button>
+      <div class="lucky-wheel-box">
+        <div class="daily-missions-title">🎡 RULETA DIARIA DE LA SUERTE</div>
+        <div class="lucky-wheel-stage">
+          <div class="lucky-wheel-pointer">▼</div>
+          <div id="luckyWheelDisc" class="lucky-wheel-disc">
+            <span class="lw-lbl lw-0">+1 💡</span>
+            <span class="lw-lbl lw-1">+2 💡</span>
+            <span class="lw-lbl lw-2">+1 🛡️</span>
+            <span class="lw-lbl lw-3">+1 💡</span>
+            <span class="lw-lbl lw-4">+2 💡</span>
+            <span class="lw-lbl lw-5">👑 MIX</span>
+          </div>
+          <div class="lucky-wheel-hub">👑</div>
+        </div>
+        <button type="button" id="btnSpinLuckyWheel" class="top-pill top-pill-gold lucky-spin-btn">🎡 ¡GIRAR RULETA GRATIS!</button>
+      </div>
+      <div class="daily-missions-box">
+        <div class="daily-missions-title">🎯 RETOS DE HOY (RECOMPENSAS GRATIS)</div>
+        <div id="dailyMissionsList" class="daily-missions-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RECORDATORIO SUAVE VIP TRAS ANUNCIOS -->
+  <div id="vipNudgeModal" class="modal-backdrop hidden">
+    <div class="modal-panel vip-panel">
+      <button type="button" id="btnCloseVipNudge" class="modal-close">&times;</button>
+      <div class="vip-big-crown">👑</div>
+      <h3 class="modal-heading">¿CANSADO DE ANUNCIOS?</h3>
+      <p class="modal-sub">Activa la <strong>Corona Real VIP</strong> por solo <strong>1,49 €</strong> (pago único para siempre): cero anuncios, +2 pistas, Escudo Anti-Haba automático y 2 cambios gratis por rosco.</p>
+      <button type="button" id="btnVipNudgeBuy" class="cta-gold vip-cta">
+        QUITAR ANUNCIOS &middot; 1,49 €
+      </button>
+      <button type="button" id="btnVipNudgeLater" class="btn-secondary full-btn" style="margin-top:8px;">
+        Ahora no, seguir jugando
+      </button>
     </div>
   </div>
 
   <!-- Fuegos artificiales y confeti navideño en primer plano -->
   <canvas id="fxCanvas" class="fx-canvas fx-top" aria-hidden="true"></canvas>
 
+  <script src="three.min.js"></script>
+  <script src="studio3d.js"></script>
+  <script src="vfx.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

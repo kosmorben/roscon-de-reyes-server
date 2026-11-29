@@ -7,9 +7,10 @@
   ];
 
   const DIFF_CONFIG = {
-    facil:   { soloTime: 0,   turnTime: 0,  hints: 4, suddenDeath: false },
-    dificil: { soloTime: 180, turnTime: 25, hints: 2, suddenDeath: false },
-    subita:  { soloTime: 15,  turnTime: 15, hints: 0, suddenDeath: true }
+    facil:   { soloTime: 0,   turnTime: 0,  hints: 4, suddenDeath: false, express: false },
+    dificil: { soloTime: 180, turnTime: 25, hints: 2, suddenDeath: false, express: false },
+    expres:  { soloTime: 60,  turnTime: 15, hints: 2, suddenDeath: false, express: true },
+    subita:  { soloTime: 15,  turnTime: 15, hints: 0, suddenDeath: true,  express: false }
   };
 
   // ==================== SPANISH NORMALIZER ====================
@@ -165,7 +166,63 @@
       }
     }
 
+    function playCrowdApplause(durationSec = 1.15, intensity = 0.22) {
+      const ac = getCtx();
+      if (!ac) return;
+      const now = ac.currentTime;
+      const len = Math.floor(ac.sampleRate * durationSec);
+      const buf = ac.createBuffer(1, len, ac.sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) {
+        const t = i / ac.sampleRate;
+        const env = Math.sin(Math.min(1, t / 0.14) * Math.PI * 0.5) * Math.pow(Math.max(0, 1 - t / durationSec), 1.35);
+        const burst = 0.55 + 0.45 * Math.sin(t * 48 + Math.sin(t * 17) * 3);
+        ch[i] = (Math.random() * 2 - 1) * env * burst;
+      }
+      const src = ac.createBufferSource();
+      src.buffer = buf;
+      const bp = ac.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = 1450;
+      bp.Q.value = 0.9;
+      const gain = ac.createGain();
+      gain.gain.setValueAtTime(intensity, now);
+      src.connect(bp);
+      bp.connect(gain);
+      gain.connect(ac.destination);
+      src.start(now);
+    }
+
+    function playCrowdOoh() {
+      const ac = getCtx();
+      if (!ac) return;
+      const now = ac.currentTime;
+      [290, 345, 415].forEach((baseF, idx) => {
+        const osc = ac.createOscillator();
+        const filt = ac.createBiquadFilter();
+        const gain = ac.createGain();
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(baseF * 1.12, now + 0.04 * idx);
+        osc.frequency.exponentialRampToValueAtTime(baseF * 0.72, now + 0.68);
+        filt.type = "bandpass";
+        filt.frequency.setValueAtTime(720, now);
+        filt.frequency.exponentialRampToValueAtTime(420, now + 0.68);
+        filt.Q.value = 2.8;
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.linearRampToValueAtTime(0.085, now + 0.12);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.72);
+        osc.connect(filt);
+        filt.connect(gain);
+        gain.connect(ac.destination);
+        osc.start(now);
+        osc.stop(now + 0.75);
+      });
+    }
+
     return {
+      applause(dur = 1.15) {
+        playCrowdApplause(dur, 0.22);
+      },
       correct(streak = 1) {
         const lift = Math.pow(2, Math.min(Math.max(0, streak - 1), 9) / 12);
         playNotes([
@@ -173,6 +230,9 @@
           { t: 0.06, d: 0.17, f1: 659.25 * lift, vol: 0.25 },
           { t: 0.12, d: 0.28, f1: 783.99 * lift, vol: 0.29 }
         ]);
+        if (streak === 5 || streak === 10 || streak === 15) {
+          playCrowdApplause(1.0, 0.20);
+        }
       },
       wrong() {
         playNotes([
@@ -209,6 +269,7 @@
           { t: 0.52, d: 0.42, f1: 2093.0, vol: 0.26 },
           { t: 0.60, d: 0.48, f1: 1046.5, vol: 0.28 }
         ]);
+        playCrowdApplause(1.35, 0.22);
       },
       haba() {
         playNotes([
@@ -216,6 +277,7 @@
           { t: 0.17, d: 0.18, f1: 349, f2: 330, vol: 0.24, type: "sawtooth" },
           { t: 0.34, d: 0.40, f1: 311, f2: 225, vol: 0.28, type: "sawtooth" }
         ]);
+        playCrowdOoh();
       }
     };
   })();
@@ -671,6 +733,7 @@
   function updateThemePill() {
     const t = getSelectedTheme();
     document.body.dataset.theme = selectedThemeId || "navidad";
+    if (window.Studio3D) window.Studio3D.setTheme(selectedThemeId || "navidad");
     const pill = document.getElementById("activeThemePill");
     if (pill && t) {
       pill.textContent = `${t.icon || "🎄"} ${t.title}`;
@@ -959,6 +1022,52 @@
     }
   });
 
+  function getActiveLetterCoords() {
+    const activeNode = document.querySelector(".letter-dot.current, .letter-dot.active, .rosco-node.active") || document.getElementById("wheelStage");
+    if (activeNode) {
+      const r = activeNode.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        return { x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+      }
+    }
+    return { x: window.innerWidth * 0.5, y: window.innerHeight * 0.34 };
+  }
+
+  let hostAudioEl = null;
+  function playHostClip(name) {
+    try {
+      if (hostAudioEl) {
+        hostAudioEl.pause();
+        hostAudioEl = null;
+      }
+      const a = new Audio(`host_sfx/${name}.ogg`);
+      a.playbackRate = 1.14;
+      a.volume = 0.92;
+      hostAudioEl = a;
+      const p = a.play();
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    } catch (_) {}
+  }
+
+  let comboBannerTimer = null;
+  function showComboBanner(streak) {
+    const el = document.getElementById("comboBanner");
+    if (!el) return;
+    let txt = "";
+    if (streak === 3) { txt = "🔥 ¡RACHA ×3!"; playHostClip("host_streak_3"); }
+    else if (streak === 5) { txt = "⚡ ¡IMPARABLE · PUNTOS ×2!"; playHostClip("host_streak_5"); }
+    else if (streak === 10) { txt = "👑 ¡LEYENDA · PUNTOS ×3!"; playHostClip("host_streak_10"); }
+    else if (streak === 15) { txt = "🌟 ¡MAESTRO DEL ROSCÓN!"; playHostClip("host_streak_10"); }
+    if (!txt) return;
+    el.textContent = txt;
+    el.classList.remove("hidden");
+    el.style.animation = "none";
+    void el.offsetWidth;
+    el.style.animation = "";
+    if (comboBannerTimer) clearTimeout(comboBannerTimer);
+    comboBannerTimer = setTimeout(() => el.classList.add("hidden"), 1700);
+  }
+
   let ceremonyTimer = null;
   function showCeremonyOverlay(kind, title, sub) {
     const ov = document.getElementById("ceremonyOverlay");
@@ -969,6 +1078,15 @@
     document.getElementById("ceremonySub").textContent = sub;
     card.classList.toggle("haba-style", kind === "haba");
     ov.classList.remove("hidden");
+    if (window.RoyalVFX) {
+      if (kind === "haba") window.RoyalVFX.onHabaCeremony();
+      else window.RoyalVFX.onKingCeremony();
+    }
+    if (kind === "king") playHostClip("host_king");
+    else if (kind === "haba") playHostClip("host_haba");
+    if (window.Studio3D && (kind === "king" || kind === "haba")) {
+      window.Studio3D.onCeremony(kind);
+    }
     if (ceremonyTimer) clearTimeout(ceremonyTimer);
     ceremonyTimer = setTimeout(() => ov.classList.add("hidden"), 2300);
   }
@@ -1089,8 +1207,56 @@
     }
   }
 
+  // ==================== 4 ESTILOS / SKINS DE PLATÓ DESBLOQUEABLES ====================
+  const STAGE_SKIN_KEY = "roscon_stage_skin_v1";
+  const STAGE_SKINS = [
+    { id: "navidad",  name: "🎄 Navidad Clásica", reqText: "Gratis",       swatch: "linear-gradient(135deg,#0f5c44,#fbc84a)", check: () => true },
+    { id: "reyes",    name: "🌌 Noche de Reyes",  reqText: "1 partida",    swatch: "linear-gradient(135deg,#133378,#ffd84d)", check: (p) => isVip || (p.gamesPlayed || 0) >= 1 },
+    { id: "imperial", name: "👑 Gala Imperial",   reqText: "25 aciertos",  swatch: "linear-gradient(135deg,#6b1038,#ffe074)", check: (p) => isVip || (p.totalCorrect || 0) >= 25 },
+    { id: "polar",    name: "❄️ Nieve Polar",     reqText: "50 aciertos",  swatch: "linear-gradient(135deg,#126c85,#d9f9ff)", check: (p) => isVip || (p.totalCorrect || 0) >= 50 },
+  ];
+
+  function applyStageSkin(skinId) {
+    const valid = STAGE_SKINS.some(s => s.id === skinId) ? skinId : "navidad";
+    document.body.dataset.skin = valid;
+    try { localStorage.setItem(STAGE_SKIN_KEY, valid); } catch (_) {}
+  }
+  applyStageSkin((() => { try { return localStorage.getItem(STAGE_SKIN_KEY) || "navidad"; } catch (_) { return "navidad"; } })());
+
+  function renderSkinsGrid(profile) {
+    const grid = document.getElementById("skinsGrid");
+    if (!grid) return;
+    const activeSkin = document.body.dataset.skin || "navidad";
+    grid.innerHTML = "";
+    for (const sk of STAGE_SKINS) {
+      const unlocked = sk.check(profile);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `skin-card${activeSkin === sk.id ? " active" : ""}${unlocked ? "" : " locked"}`;
+      btn.innerHTML = `
+        <span class="skin-swatch" style="background:${sk.swatch}"></span>
+        <span class="skin-meta">
+          <span>${sk.name}</span>
+          <small>${unlocked ? (activeSkin === sk.id ? "✅ Activo" : "Tocar para usar") : `🔒 ${sk.reqText}`}</small>
+        </span>
+      `;
+      btn.addEventListener("click", () => {
+        if (!unlocked) {
+          showSurpriseToast("haba", `🔒 Desbloquea «${sk.name}» con ${sk.reqText} (o con VIP)`);
+          return;
+        }
+        applyStageSkin(sk.id);
+        SFX.correct(3);
+        if (window.RoyalVFX) window.RoyalVFX.onTapSpark(window.innerWidth * 0.5, window.innerHeight * 0.45, "#ffd84d");
+        renderSkinsGrid(profile);
+      });
+      grid.appendChild(btn);
+    }
+  }
+
   function openMedalsModal() {
     const p = loadPlayerProfile();
+    renderSkinsGrid(p);
     const r = getRoyalRankInfo(p.totalCorrect);
     document.getElementById("medalsRankTitle").textContent = r.cur.label;
     document.getElementById("medalsRankSub").textContent =
@@ -1176,6 +1342,8 @@
     for (const s of document.querySelectorAll(".screen")) {
       s.classList.toggle("active", s.id === id);
     }
+    if (window.Studio3D) window.Studio3D.setScreen(id);
+    if (window.RoyalVFX) window.RoyalVFX.onScreenChange(id);
     updateMusicEngine();
   }
 
@@ -1316,10 +1484,13 @@
     game.startedAtMs = Date.now();
     game.habaShieldUsed = false;
     game.players = [];
+    const partyInputs = Array.from(document.querySelectorAll(".party-name-input"));
     for (let i = 0; i < selectedPlayers; i++) {
+      const customName = selectedPlayers > 1 && partyInputs[i] ? partyInputs[i].value.trim() : "";
+      const baseName = customName || `Jugador ${i + 1}`;
       game.players.push({
         id: i,
-        name: isVip && i === 0 ? "👑 Jugador 1" : `Jugador ${i + 1}`,
+        name: isVip && i === 0 ? `👑 ${baseName}` : baseName,
         score: 0,
         correct: 0,
         wrong: 0,
@@ -1392,6 +1563,8 @@
       if (!game.active) return;
       game.timeRemaining = Math.max(0, game.timeRemaining - 1);
       if (game.timeRemaining <= 10 && game.timeRemaining > 0) SFX.tick();
+      const sg = document.getElementById("screenGame");
+      if (sg) sg.classList.toggle("timer-urgent", game.timeLimit > 0 && game.timeRemaining > 0 && game.timeRemaining <= 15);
       if (game.timeRemaining <= 0) {
         if (game.isOnline) {
           if (isMyActiveTurn()) {
@@ -1454,6 +1627,7 @@
     if (screenGame) {
       const sprint = game.active && game.timeLimit > 0 && game.timeRemaining > 0 && game.timeRemaining <= 20;
       screenGame.classList.toggle("sprint-final", sprint);
+      if (window.Studio3D) window.Studio3D.setSprintFinal(sprint);
     }
 
     const ring = document.getElementById("timerRingProgress");
@@ -1670,10 +1844,18 @@
 
     // Haz luminoso hacia la letra activa
     const deg = (game.currentIndex / game.items.length) * 360;
+    if (window.Studio3D) window.Studio3D.setActiveLetter(game.currentIndex, game.items.length);
     document.getElementById("wheelSpotlight").style.transform = `rotate(${deg}deg)`;
 
-    // Centro del Roscón
-    document.getElementById("centerLetter").textContent = item.q.Letter;
+    // Centro del Roscón con giro 3D al cambiar de letra
+    const centerLetterEl = document.getElementById("centerLetter");
+    const letterChanged = centerLetterEl.textContent !== item.q.Letter;
+    centerLetterEl.textContent = item.q.Letter;
+    if (letterChanged) {
+      centerLetterEl.classList.remove("letter-pop");
+      void centerLetterEl.offsetWidth;
+      centerLetterEl.classList.add("letter-pop");
+    }
     renderClockOnly();
 
     // Tarjeta de pregunta
@@ -1683,12 +1865,26 @@
         : `EMPIEZA POR ${item.q.Letter}`;
 
     const stEl = document.getElementById("streakPill");
-    stEl.textContent = player.streak >= 2 ? `🔥 Racha ×${player.streak}` : "";
+    stEl.classList.remove("fire-x2", "fire-x3");
+    if (player.streak >= 10) {
+      stEl.textContent = `🔥🔥 Racha ×${player.streak} (x3 PTS)`;
+      stEl.classList.add("fire-x3");
+    } else if (player.streak >= 5) {
+      stEl.textContent = `🔥 Racha ×${player.streak} (x2 PTS)`;
+      stEl.classList.add("fire-x2");
+    } else {
+      stEl.textContent = player.streak >= 2 ? `🔥 Racha ×${player.streak}` : "";
+    }
     const wheelStage = document.getElementById("wheelStage");
     if (wheelStage) wheelStage.classList.toggle("streak-hot", player.streak >= 3);
 
     const clueEl = document.getElementById("clueText");
-    clueEl.textContent = item.q.Clue;
+    if (clueEl.textContent !== item.q.Clue) {
+      clueEl.textContent = item.q.Clue;
+      clueEl.classList.remove("clue-enter");
+      void clueEl.offsetWidth;
+      clueEl.classList.add("clue-enter");
+    }
     clueEl.classList.toggle("compact", item.q.Clue.length > 82);
     document.getElementById("wordMeta").textContent =
       `${item.q.Answer.length} letras · Vuelta ${game.lap} · ${remaining} pendientes`;
@@ -1702,10 +1898,13 @@
       const box = document.createElement("div");
       const isClue = item.q.Mode === "StartsWith" && i === 0;
       const isHint = !isClue && item.revealed.includes(i);
-      box.className = `word-slot${compact ? " compact" : ""}${isClue ? " clue" : isHint ? " hint" : ""}`;
+      const justHinted = isHint && item._lastHintIdx === i;
+      box.className = `word-slot${compact ? " compact" : ""}${isClue ? " clue" : isHint ? " hint" : ""}${justHinted ? " hint-just-revealed" : ""}`;
+      box.style.animationDelay = justHinted ? "0s" : `${Math.min(i * 0.022, 0.24)}s`;
       box.textContent = (isClue || isHint) ? item.q.Answer[i].toUpperCase() : "";
       slotsEl.appendChild(box);
     }
+    item._lastHintIdx = -1;
 
     const turnBanner = document.getElementById("onlineTurnBanner");
     if (turnBanner) {
@@ -1769,6 +1968,8 @@
     btn.disabled = !myTurn || !!game.revealing;
     const activeListen = myTurn && game.listening;
     btn.classList.toggle("listening", activeListen);
+    const qCard = document.getElementById("questionCard");
+    if (qCard) qCard.classList.toggle("listening-live", activeListen);
     if (eq) eq.classList.toggle("hidden", !activeListen);
     if (eqIdleTimer) {
       clearInterval(eqIdleTimer);
@@ -1866,8 +2067,10 @@
 
     const pick = hidden[Math.floor(Math.random() * hidden.length)];
     item.revealed.push(pick);
+    item._lastHintIdx = pick;
     player.hintsLeft--;
     SFX.hint();
+    spawnMiniBurst(0.5, 0.56, "#ffe066", "#ffffff");
     renderGame();
   }
 
@@ -1882,6 +2085,11 @@
     if (!item) return;
     item.status = "passed";
     game.players[game.currentPlayerIndex].streak = 0;
+    if (window.RoyalVFX) {
+      const pos = getActiveLetterCoords();
+      window.RoyalVFX.setStreak(0);
+      window.RoyalVFX.onPass(pos.x, pos.y);
+    }
     if (game.isSuddenDeath && game.timeLimit > 0) game.timeRemaining = game.timeLimit;
     SFX.pass();
     advanceTurn(true);
@@ -1913,16 +2121,13 @@
     const L = item.q.Letter.toUpperCase();
     const titleEl = document.getElementById("secondChanceTitle");
     const subEl = document.getElementById("secondChanceSub");
-    const btnSame = document.getElementById("btnRetrySameAd");
     const btnSwap = document.getElementById("btnRetrySwapAd");
     if (titleEl) titleEl.textContent = `❌ FALLO EN LA ${L} · ¿OTRA OPORTUNIDAD?`;
     if (isVip) {
       if (subEl) subEl.textContent = `Ventaja Corona Real VIP (${game.vipRetriesLeft} gratis en este rosco):`;
-      if (btnSame) btnSame.textContent = `👑 Repetir esta misma pregunta (Gratis VIP)`;
       if (btnSwap) btnSwap.textContent = `👑 Cambiar por otra pregunta de la ${L} (Gratis VIP)`;
     } else {
       if (subEl) subEl.textContent = `Salva la letra ${L} viendo un anuncio corto:`;
-      if (btnSame) btnSame.textContent = `🎬 Repetir esta misma pregunta`;
       if (btnSwap) btnSwap.textContent = `🎬 Cambiar por otra pregunta de la ${L}`;
     }
     document.getElementById("secondChanceModal")?.classList.remove("hidden");
@@ -1969,10 +2174,10 @@
       else game.habaFound = true;
       if (isVip) {
         SFX.hint();
-        showCeremonyOverlay("shield", "🛡️ ¡ESCUDO VIP!", `Tu Corona Real evitó los -75 pts del Haba`);
+        showCeremonyOverlay("shield", "🛡️ ¡ESCUDO VIP!", `Tu Corona Real evitó los -500 pts del Haba`);
       } else if (consumeFreeGiftShield()) {
         SFX.hint();
-        showCeremonyOverlay("shield", "🎁 ¡ESCUDO DE REGALO!", `Tu Escudo Diario evitó los -75 pts del Haba`);
+        showCeremonyOverlay("shield", "🎁 ¡ESCUDO DE REGALO!", `Tu Escudo Diario evitó los -500 pts del Haba`);
         showSurpriseToast("king", `🛡️ ¡Tu Escudo del Regalo Diario bloqueó el Haba en la ${item.q.Letter}!`);
       } else if (game.players.length === 1 && selectedThemeId !== "infantil") {
         pendingHabaContext = { player, letter: item.q.Letter, passPlayerAfter: true, basePts: 0 };
@@ -1980,11 +2185,11 @@
         return;
       } else {
         player.foundHaba = true;
-        player.score = Math.max(0, player.score - 75);
+        player.score = Math.max(0, player.score - 500);
         SFX.haba();
         if (window.RosconAndroid) window.RosconAndroid.vibrate(180);
-        showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${item.q.Letter}!`, "Pagas el Roscón (-75 PUNTOS)");
-        showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${item.q.Letter}! Pagas el Roscón (-75 pts)`);
+        showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${item.q.Letter}!`, "Pagas el Roscón (-500 PUNTOS)");
+        showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${item.q.Letter}! Pagas el Roscón (-500 pts)`);
       }
     }
 
@@ -2012,11 +2217,11 @@
       showSurpriseToast("king", `🛡️ ¡Escudo Real! Esquivaste el Haba en la ${letter}`);
     } else {
       player.foundHaba = true;
-      player.score = Math.max(0, player.score + basePts - 75);
+      player.score = Math.max(0, player.score + basePts - 500);
       SFX.haba();
       if (window.RosconAndroid) window.RosconAndroid.vibrate(180);
-      showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${letter}!`, "Te toca pagar el Roscón (-75 pts)");
-      showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${letter}! Pagas el Roscón (-75 pts)`);
+      showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${letter}!`, "Te toca pagar el Roscón (-500 pts)");
+      showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${letter}! Pagas el Roscón (-500 pts)`);
     }
 
     if (game.timeLimit > 0) startClock();
@@ -2041,6 +2246,8 @@
       player.bestStreak = Math.max(player.bestStreak, player.streak);
       let pts = Math.max(40, 100 - Math.max(0, item.revealed.length - 1) * 20)
               + Math.min(125, (player.streak - 1) * 25);
+      const streakMult = player.streak >= 10 ? 3 : (player.streak >= 5 ? 2 : 1);
+      pts *= streakMult;
 
       const card = document.getElementById("questionCard");
       if (card) {
@@ -2050,6 +2257,29 @@
       flashAnswerTiles(item.q.Answer, true);
       spawnScorePop(player.streak >= 3 ? `+${pts} 🔥×${player.streak}` : `+${pts}`);
       spawnMiniBurst(0.5, 0.30, "#ffd84d", "#25eb93");
+      if (window.RoyalVFX) {
+        const pos = getActiveLetterCoords();
+        window.RoyalVFX.onCorrect(pos.x, pos.y, player.streak);
+      }
+      showComboBanner(player.streak);
+      updateDailyMissionsProgress({ correctDelta: 1, streak: player.streak });
+      if (window.Studio3D) window.Studio3D.onCorrect(player.streak);
+      const ws = document.getElementById("wheelStage");
+      if (ws) {
+        ws.classList.remove("wheel-kick-ok", "wheel-kick-bad");
+        void ws.offsetWidth;
+        ws.classList.add("wheel-kick-ok");
+        const wave = document.createElement("div");
+        wave.className = `wheel-shockwave${player.streak >= 5 ? " gold" : ""}`;
+        ws.appendChild(wave);
+        setTimeout(() => wave.remove(), 650);
+      }
+      const spEl = document.getElementById("topProgress");
+      if (spEl) {
+        spEl.classList.remove("score-bump");
+        void spEl.offsetWidth;
+        spEl.classList.add("score-bump");
+      }
 
       const kingEntry = (game.kings || []).find(k => k.index === game.currentIndex && !k.found);
       const habaEntry = (game.habas || []).find(h => h.index === game.currentIndex && !h.found);
@@ -2091,11 +2321,11 @@
           return;
         } else {
           player.foundHaba = true;
-          player.score = Math.max(0, player.score + pts - 75);
+          player.score = Math.max(0, player.score + pts - 500);
           SFX.haba();
           if (window.RosconAndroid) window.RosconAndroid.vibrate(180);
-          showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${item.q.Letter}!`, "Pagas el Roscón (-75 PUNTOS)");
-          showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${item.q.Letter}! Pagas el Roscón (-75 pts)`);
+          showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${item.q.Letter}!`, "Pagas el Roscón (-500 PUNTOS)");
+          showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${item.q.Letter}! Pagas el Roscón (-500 pts)`);
         }
       } else {
         player.score += pts;
@@ -2110,7 +2340,16 @@
       updateVoiceButton();
       setTimeout(() => {
         game.revealing = false;
-        if (game.active) advanceTurn(false);
+        if (game.active) {
+          const prevPos = getActiveLetterCoords();
+          advanceTurn(false);
+          if (window.RoyalVFX) {
+            requestAnimationFrame(() => {
+              const nextPos = getActiveLetterCoords();
+              window.RoyalVFX.onLetterTravel(prevPos.x, prevPos.y, nextPos.x, nextPos.y);
+            });
+          }
+        }
       }, 540);
     } else {
       item.status = "wrong";
@@ -2121,6 +2360,17 @@
       card.classList.remove("shake");
       void card.offsetWidth;
       card.classList.add("shake");
+      if (window.RoyalVFX) {
+        const pos = getActiveLetterCoords();
+        window.RoyalVFX.onWrong(pos.x, pos.y);
+      }
+      if (window.Studio3D) window.Studio3D.onWrong();
+      const wsBad = document.getElementById("wheelStage");
+      if (wsBad) {
+        wsBad.classList.remove("wheel-kick-ok", "wheel-kick-bad");
+        void wsBad.offsetWidth;
+        wsBad.classList.add("wheel-kick-bad");
+      }
 
       const canOfferSecondChance =
         game.players.length === 1 &&
@@ -2145,10 +2395,10 @@
         else game.habaFound = true;
         if (isVip) {
           SFX.hint();
-          showCeremonyOverlay("shield", "🛡️ ¡ESCUDO VIP!", `Tu Corona Real evitó los -75 pts del Haba`);
+          showCeremonyOverlay("shield", "🛡️ ¡ESCUDO VIP!", `Tu Corona Real evitó los -500 pts del Haba`);
         } else if (consumeFreeGiftShield()) {
           SFX.hint();
-          showCeremonyOverlay("shield", "🎁 ¡ESCUDO DE REGALO!", `Tu Escudo Diario evitó los -75 pts del Haba`);
+          showCeremonyOverlay("shield", "🎁 ¡ESCUDO DE REGALO!", `Tu Escudo Diario evitó los -500 pts del Haba`);
           showSurpriseToast("king", `🛡️ ¡Tu Escudo del Regalo Diario bloqueó el Haba en la ${item.q.Letter}!`);
         } else if (game.players.length === 1 && selectedThemeId !== "infantil") {
           stopClock();
@@ -2157,11 +2407,11 @@
           return;
         } else {
           player.foundHaba = true;
-          player.score = Math.max(0, player.score - 75);
+          player.score = Math.max(0, player.score - 500);
           SFX.haba();
           if (window.RosconAndroid) window.RosconAndroid.vibrate(180);
-          showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${item.q.Letter}!`, "Pagas el Roscón (-75 PUNTOS)");
-          showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${item.q.Letter}! Pagas el Roscón (-75 pts)`);
+          showCeremonyOverlay("haba", `🫘 ¡EL HABA EN LA ${item.q.Letter}!`, "Pagas el Roscón (-500 PUNTOS)");
+          showSurpriseToast("haba", `¡TE TOCÓ EL HABA EN LA ${item.q.Letter}! Pagas el Roscón (-500 pts)`);
         }
       } else {
         SFX.wrong();
@@ -2190,9 +2440,9 @@
 
     for (const raw of candidates) {
       const norm = normalizeSpanish(raw);
-      if (norm === "paso" || norm === "siguiente" || norm === "pasa"
-          || norm.includes("pasapalabra") || norm.includes("pasa palabra") || norm.includes("paso palabra")) {
-        showHeardBubble("⏭ Pasapalabra");
+      if (norm === "paso" || norm === "pasar" || norm === "siguiente" || norm === "pasa"
+          || norm.startsWith("paso ") || norm.includes("paso palabra")) {
+        showHeardBubble("⏭ Paso");
         passWord();
         return;
       }
@@ -2250,32 +2500,68 @@
         : (totalCorrect === game.items.length ? "¡24 de 24 palabras!" : `${totalCorrect} de ${game.items.length} aciertos`);
 
     document.getElementById("summarySubtitle").textContent =
-      `${top.correct} aciertos · ${top.score} puntos · Mejor racha: ${top.bestStreak}`;
+      `${top.correct} aciertos · 0 puntos · Mejor racha: ${top.bestStreak}`;
+    const sgEl = document.getElementById("screenGame");
+    if (sgEl) sgEl.classList.remove("timer-urgent");
+    if (reason !== "abandoned") {
+      updateDailyMissionsProgress({ completedDelta: 1 });
+    }
+    // Animación count-up de puntos en el resumen final
+    (function animateSummaryScore(targetScore) {
+      const subEl = document.getElementById("summarySubtitle");
+      if (!subEl) return;
+      const startTs = performance.now();
+      const dur = 950;
+      function step(now) {
+        const p = Math.min(1, (now - startTs) / dur);
+        const eased = 1 - Math.pow(1 - p, 3);
+        const cur = Math.round(targetScore * eased);
+        subEl.textContent = `${top.correct} aciertos · ${cur} puntos · Mejor racha: ${top.bestStreak}`;
+        if (p < 1) requestAnimationFrame(step);
+      }
+      requestAnimationFrame(step);
+    })(top.score || 0);
 
     const rankBox = document.getElementById("summaryRanking");
     rankBox.innerHTML = "";
+    const podiumIcons = ["🥇", "🥈", "🥉", "4.º"];
     ranked.forEach((p, idx) => {
       const row = document.createElement("div");
       row.className = `rank-row${idx === 0 ? " winner" : ""}`;
       let tags = "";
-      if (p.foundKing) tags += " ★REY";
-      if (p.foundHaba) tags += " (HABA)";
-      row.innerHTML = `<span>#${idx + 1} ${p.name}${tags}</span><span class="rank-stats">${p.correct} aciertos · ${p.score} pts</span>`;
+      if (p.foundKing) tags += " 👑REY";
+      if (p.foundHaba) tags += " 🫘HABA";
+      const medal = game.players.length > 1 ? (podiumIcons[idx] || `#${idx + 1}`) : `#${idx + 1}`;
+      row.innerHTML = `<span>${medal} ${p.name}${tags}</span><span class="rank-stats">${p.correct} aciertos · ${p.score} pts</span>`;
       rankBox.appendChild(row);
     });
+
+    const totalWrong = game.items.filter(x => x.status === "wrong").length;
+    const totalPending = game.items.length - totalCorrect - totalWrong;
+    const statsBar = document.getElementById("summaryReviewStats");
+    if (statsBar) {
+      statsBar.innerHTML = `
+        <span class="review-stat-pill ok">✅ ${totalCorrect} aciertos</span>
+        <span class="review-stat-pill bad">❌ ${totalWrong} fallos</span>
+        <span class="review-stat-pill skip">🟡 ${totalPending} sin responder</span>
+      `;
+    }
 
     const revBox = document.getElementById("summaryReview");
     revBox.innerHTML = "";
     game.items.forEach((it, idx) => {
       const card = document.createElement("div");
-      card.className = "review-card";
+      card.className = `review-card ${it.status}`;
       let badge = "";
-      if (idx === game.prizeIndex) badge = " ★ REY";
-      else if (idx === game.habaIndex) badge = " · HABA";
+      if (idx === game.prizeIndex) badge = " 👑 REY";
+      else if (idx === game.habaIndex) badge = " · 🫘 HABA";
+      const statusLabel = it.status === "correct"
+        ? "✅ Acierto"
+        : (it.status === "wrong" ? "❌ Fallo" : "🟡 Sin responder");
       card.innerHTML = `
         <div class="review-letter ${it.status}">${it.q.Letter}</div>
         <div class="review-body">
-          <div class="review-ans">${it.q.Answer.toUpperCase()}${badge}</div>
+          <div class="review-ans">${it.q.Answer.toUpperCase()}${badge}<span class="review-status-tag ${it.status}">${statusLabel}</span></div>
           <div class="review-clue">${it.q.Clue}</div>
         </div>`;
       revBox.appendChild(card);
@@ -2310,13 +2596,25 @@
     }
 
     showScreen("screenSummary");
+    const sumEl = document.getElementById("screenSummary");
+    if (sumEl) sumEl.scrollTop = 0;
     if (reason !== "abandoned") {
       if (reason === "timeout") {
         SFX.wrong();
       } else {
         SFX.fireworks();
         triggerFireworks();
+        playHostClip("host_victory");
       }
+      // Intersticial suave solo al terminar un Rosco completo (nunca VIP, nunca Infantil, nunca Online)
+      if (!isVip && !game.isOnline && selectedThemeId !== "infantil" && window.RosconAndroid && window.RosconAndroid.showEndOfRoscoInterstitial) {
+        setTimeout(() => {
+          if (!game.active) window.RosconAndroid.showEndOfRoscoInterstitial();
+        }, 1800);
+      }
+      setTimeout(() => {
+        if (!game.active) showVipNudgeIfDue();
+      }, 2600);
     }
   }
 
@@ -2445,15 +2743,20 @@
 
   function buildEmojiShareText() {
     const ranked = [...game.players].sort((a, b) => (b.correct - a.correct) || (b.score - a.score));
-    const top = ranked[0] || { correct: 0, score: 0, foundKing: false };
+    const top = ranked[0] || { name: "Jugador", correct: 0, score: 0, foundKing: false, foundHaba: false };
     const ringEmojis = game.items.map((it, idx) => {
       if (game.prizeFound && idx === game.prizeIndex && it.status === "correct") return "👑";
       if (it.status === "correct") return "🟢";
       if (it.status === "wrong") return "🔴";
       return "🟡";
     }).join("");
-    const modeLabel = game.isDaily ? `🔥 Rosco del Día (${game.dailyDate})` : `🎄 Roscón de Reyes`;
-    return `${modeLabel}: ${top.correct}/24 aciertos (${top.score} pts)${top.foundKing ? " ★¡Me tocó el Rey!" : ""}\n${ringEmojis}\n¿Me superas hablando? 👉 https://newbieprostudio.itch.io/roscon-de-reyes`;
+    const modeLabel = game.isDaily ? `🔥 Roscón del Día (${game.dailyDate})` : `🎄 Roscón de Reyes`;
+    if (ranked.length > 1) {
+      const podium = ranked.map((p, i) => `${["🥇", "🥈", "🥉", "4.º"][i] || `#${i+1}`} ${p.name}: ${p.correct}/24 (${p.score} pts)`).join("\n");
+      return `${modeLabel} · Modo Fiesta 🎉\n${podium}\n${ringEmojis}\n¿Superas a nuestra familia? 👉 https://newbieprostudio.itch.io/roscon-de-reyes`;
+    }
+    const surpriseTag = top.foundKing ? " 👑 ¡Encontré al Rey!" : (top.foundHaba ? " 🫘 ¡Me tocó el Haba!" : "");
+    return `${modeLabel}: ${top.correct}/24 aciertos (${top.score} pts)${surpriseTag}\n${ringEmojis}\n¿Me superas jugando por voz? 👉 https://newbieprostudio.itch.io/roscon-de-reyes`;
   }
 
   async function shareVictoryCard() {
@@ -3013,7 +3316,7 @@
       } else if (ev.surprise === "haba") {
         SFX.haba();
         if (window.RosconAndroid) window.RosconAndroid.vibrate(180);
-        showSurpriseToast("haba", `¡${ev.actorName} sacó EL HABA en la ${ev.letter}! (-75 pts)`);
+        showSurpriseToast("haba", `¡${ev.actorName} sacó EL HABA en la ${ev.letter}! (-500 pts)`);
       } else if (ev.type === "correct") {
         SFX.correct();
         if (window.RosconAndroid) window.RosconAndroid.vibrate(35);
@@ -3024,6 +3327,17 @@
           card.classList.remove("shake");
           void card.offsetWidth;
           card.classList.add("shake");
+      if (window.RoyalVFX) {
+        const pos = getActiveLetterCoords();
+        window.RoyalVFX.onWrong(pos.x, pos.y);
+      }
+      if (window.Studio3D) window.Studio3D.onWrong();
+      const wsBad = document.getElementById("wheelStage");
+      if (wsBad) {
+        wsBad.classList.remove("wheel-kick-ok", "wheel-kick-bad");
+        void wsBad.offsetWidth;
+        wsBad.classList.add("wheel-kick-bad");
+      }
         }
         if (window.RosconAndroid) window.RosconAndroid.vibrate(70);
       } else if (ev.type === "pass" || ev.type === "timeout") {
@@ -3197,17 +3511,26 @@
   function updateSetupUi() {
     const twoWrap = document.getElementById("twoPlayerModeWrap");
     if (twoWrap) twoWrap.classList.toggle("hidden", selectedPlayers !== 2);
+    const showPartyNames = selectedPlayers >= 3 || (selectedPlayers === 2 && selectedTwoPlayerMode === "local");
+    const partyWrap = document.getElementById("partyNamesWrap");
+    if (partyWrap) {
+      partyWrap.classList.toggle("hidden", !showPartyNames);
+      partyWrap.querySelectorAll(".party-name-input").forEach((inp, idx) => {
+        inp.classList.toggle("hidden", idx >= selectedPlayers);
+      });
+    }
     const startBtn = document.getElementById("btnStart");
     if (startBtn) {
       startBtn.textContent = (selectedPlayers === 2 && selectedTwoPlayerMode === "online")
         ? "JUGAR ONLINE 1 VS 1"
-        : "¡EMPEZAR PARTIDA!";
+        : (selectedPlayers >= 3 ? `¡EMPEZAR FIESTA (${selectedPlayers} JUGADORES)! 🎉` : "¡EMPEZAR PARTIDA!");
     }
   }
 
   document.querySelectorAll("#playerCountRow .choice-btn").forEach(btn => {
     btn.addEventListener("click", () => {
-      selectedPlayers = Number(btn.dataset.players) === 2 ? 2 : 1;
+      const n = Number(btn.dataset.players) || 1;
+      selectedPlayers = Math.max(1, Math.min(4, n));
       document.querySelectorAll("#playerCountRow .choice-btn").forEach(b => b.classList.toggle("active", b === btn));
       updateSetupUi();
     });
@@ -3224,7 +3547,7 @@
   document.querySelectorAll("#difficultyRow .choice-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       const d = btn.dataset.diff;
-      selectedDiff = (d === "dificil" || d === "subita") ? d : "facil";
+      selectedDiff = (d === "dificil" || d === "subita" || d === "expres") ? d : "facil";
       document.querySelectorAll("#difficultyRow .choice-btn").forEach(b => b.classList.toggle("active", b === btn));
     });
   });
@@ -3234,7 +3557,46 @@
     document.getElementById("medalsModal").classList.add("hidden");
   });
 
+  const ADS_WATCHED_KEY = "roscon_ads_watched_v1";
+  let pendingVipNudgeAfterMatch = false;
+
+  function trackRewardedAdAndMaybeNudgeVip() {
+    if (isVip) return;
+    let count = 0;
+    try {
+      count = (Number(localStorage.getItem(ADS_WATCHED_KEY)) || 0) + 1;
+      localStorage.setItem(ADS_WATCHED_KEY, String(count));
+    } catch (_) {
+      count = 1;
+    }
+    if (count === 2 || (count > 2 && (count - 2) % 4 === 0)) {
+      pendingVipNudgeAfterMatch = true;
+    }
+  }
+
+  function showVipNudgeIfDue() {
+    if (!pendingVipNudgeAfterMatch || isVip) return;
+    pendingVipNudgeAfterMatch = false;
+    document.getElementById("vipNudgeModal")?.classList.remove("hidden");
+  }
+
+  document.getElementById("btnCloseVipNudge")?.addEventListener("click", () => {
+    document.getElementById("vipNudgeModal")?.classList.add("hidden");
+  });
+  document.getElementById("btnVipNudgeLater")?.addEventListener("click", () => {
+    document.getElementById("vipNudgeModal")?.classList.add("hidden");
+  });
+  document.getElementById("btnVipNudgeBuy")?.addEventListener("click", () => {
+    document.getElementById("vipNudgeModal")?.classList.add("hidden");
+    if (window.RosconAndroid && window.RosconAndroid.buyVipUpgrade) {
+      window.RosconAndroid.buyVipUpgrade();
+    } else {
+      document.getElementById("vipModal")?.classList.remove("hidden");
+    }
+  });
+
   window.onAndroidRewardGranted = (kind) => {
+    trackRewardedAdAndMaybeNudgeVip();
     if (kind === "haba_shield") {
       finalizeHabaChoice(true);
       return;
@@ -3393,6 +3755,84 @@
     return false;
   }
 
+  // ==================== RETOS DIARIOS (MISIONES CON RECOMPENSA) ====================
+  const DAILY_MISSIONS_KEY = "roscon_daily_missions_v1";
+  const DAILY_MISSIONS_DEF = [
+    { id: "m_correct10", name: "Acierta 10 letras hoy",   target: 10, field: "correct",   hints: 1, shields: 0, rewardLabel: "+1 💡" },
+    { id: "m_streak5",   name: "Consigue racha de 5",     target: 5,  field: "bestStreak", hints: 1, shields: 0, rewardLabel: "+1 💡" },
+    { id: "m_finish1",   name: "Completa 1 Roscón hoy",   target: 1,  field: "completed", hints: 0, shields: 1, rewardLabel: "+1 🛡️" },
+  ];
+
+  function loadDailyMissions() {
+    const today = getTodayDateStr();
+    try {
+      const s = JSON.parse(localStorage.getItem(DAILY_MISSIONS_KEY) || "{}");
+      if (s.date === today) {
+        return {
+          date: today,
+          correct: Number(s.correct) || 0,
+          bestStreak: Number(s.bestStreak) || 0,
+          completed: Number(s.completed) || 0,
+          claimed: Array.isArray(s.claimed) ? s.claimed : [],
+        };
+      }
+    } catch (_) {}
+    return { date: today, correct: 0, bestStreak: 0, completed: 0, claimed: [] };
+  }
+
+  function saveDailyMissions(m) {
+    try { localStorage.setItem(DAILY_MISSIONS_KEY, JSON.stringify(m)); } catch (_) {}
+  }
+
+  function updateDailyMissionsProgress({ correctDelta = 0, streak = 0, completedDelta = 0 } = {}) {
+    const m = loadDailyMissions();
+    if (correctDelta) m.correct += correctDelta;
+    if (streak > m.bestStreak) m.bestStreak = streak;
+    if (completedDelta) m.completed += completedDelta;
+    saveDailyMissions(m);
+  }
+
+  function renderDailyMissionsUI() {
+    const list = document.getElementById("dailyMissionsList");
+    if (!list) return;
+    const m = loadDailyMissions();
+    list.innerHTML = "";
+    for (const def of DAILY_MISSIONS_DEF) {
+      const val = Math.min(def.target, m[def.field] || 0);
+      const pct = Math.round((val / def.target) * 100);
+      const isClaimed = m.claimed.includes(def.id);
+      const isReady = val >= def.target && !isClaimed;
+      const row = document.createElement("div");
+      row.className = `mission-row${val >= def.target ? " done" : ""}`;
+      row.innerHTML = `
+        <div class="mission-info">
+          <div class="mission-name">${def.name} (${val}/${def.target})</div>
+          <div class="mission-bar-wrap"><div class="mission-bar-fill" style="width:${pct}%"></div></div>
+        </div>
+        <button type="button" class="mission-claim-btn${isReady ? " ready" : (isClaimed ? " claimed" : "")}" ${isReady ? "" : "disabled"}>
+          ${isClaimed ? "✅ Listo" : (isReady ? `Reclamar ${def.rewardLabel}` : def.rewardLabel)}
+        </button>
+      `;
+      if (isReady) {
+        row.querySelector("button")?.addEventListener("click", () => {
+          const cur = loadDailyMissions();
+          if (cur.claimed.includes(def.id)) return;
+          cur.claimed.push(def.id);
+          saveDailyMissions(cur);
+          const gst = loadDailyGiftState();
+          gst.bankHints += def.hints;
+          gst.bankShields += def.shields;
+          saveDailyGiftState(gst);
+          SFX.fireworks();
+          if (window.RoyalVFX) window.RoyalVFX.onDailyGift();
+          renderDailyMissionsUI();
+          showSurpriseToast("king", `🎯 ¡Reto completado! ${def.rewardLabel} guardado en tu mochila`);
+        });
+      }
+      list.appendChild(row);
+    }
+  }
+
   function openDailyGiftModal() {
     const modal = document.getElementById("dailyGiftModal");
     if (!modal) return;
@@ -3431,8 +3871,61 @@
       claimBtn.disabled = alreadyClaimed;
       claimBtn.textContent = alreadyClaimed ? "✅ REGALO DE HOY RECOGIDO" : "¡ABRIR REGALO DE HOY! 🎁";
     }
+    renderDailyMissionsUI();
+    updateLuckyWheelBtn();
     modal.classList.remove("hidden");
   }
+
+  // ==================== RULETA DIARIA DE LA SUERTE ====================
+  const LUCKY_WHEEL_KEY = "roscon_lucky_wheel_v1";
+  const LUCKY_SLICES = [
+    { label: "+1 💡 Pista",           hints: 1, shields: 0 },
+    { label: "+2 💡 Pistas",          hints: 2, shields: 0 },
+    { label: "+1 🛡️ Escudo Anti-Haba", hints: 0, shields: 1 },
+    { label: "+1 💡 Pista",           hints: 1, shields: 0 },
+    { label: "+2 💡 Pistas",          hints: 2, shields: 0 },
+    { label: "👑 +1 🛡️ y +1 💡",      hints: 1, shields: 1 },
+  ];
+  let luckyWheelSpinning = false;
+  let luckyWheelDeg = 0;
+
+  function hasSpunWheelToday() {
+    try { return localStorage.getItem(LUCKY_WHEEL_KEY) === getTodayDateStr(); } catch (_) { return false; }
+  }
+
+  function updateLuckyWheelBtn() {
+    const btn = document.getElementById("btnSpinLuckyWheel");
+    if (!btn) return;
+    const spun = hasSpunWheelToday();
+    btn.disabled = spun || luckyWheelSpinning;
+    btn.textContent = spun ? "✅ RULETA GIRADA HOY (VUELVE MAÑANA)" : "🎡 ¡GIRAR RULETA GRATIS!";
+  }
+
+  document.getElementById("btnSpinLuckyWheel")?.addEventListener("click", () => {
+    if (luckyWheelSpinning || hasSpunWheelToday()) return;
+    luckyWheelSpinning = true;
+    updateLuckyWheelBtn();
+    const disc = document.getElementById("luckyWheelDisc");
+    const winIdx = Math.floor(Math.random() * LUCKY_SLICES.length);
+    const sliceCenter = winIdx * 60 + 30;
+    const targetMod = (360 - sliceCenter) % 360;
+    luckyWheelDeg += 1800 + targetMod - (luckyWheelDeg % 360);
+    if (disc) disc.style.transform = `rotate(${luckyWheelDeg}deg)`;
+    SFX.pass();
+    setTimeout(() => {
+      luckyWheelSpinning = false;
+      try { localStorage.setItem(LUCKY_WHEEL_KEY, getTodayDateStr()); } catch (_) {}
+      const prize = LUCKY_SLICES[winIdx];
+      const gst = loadDailyGiftState();
+      gst.bankHints += prize.hints;
+      gst.bankShields += prize.shields;
+      saveDailyGiftState(gst);
+      SFX.fireworks();
+      if (window.RoyalVFX) window.RoyalVFX.onDailyGift();
+      updateLuckyWheelBtn();
+      showSurpriseToast("king", `🎡 ¡Premio de la Ruleta! ${prize.label} añadido a tu mochila`);
+    }, 3850);
+  });
 
   document.getElementById("btnOpenDailyGift")?.addEventListener("click", openDailyGiftModal);
   document.getElementById("btnCloseDailyGift")?.addEventListener("click", () => {
@@ -3455,13 +3948,40 @@
     showCeremonyOverlay("king", `🎁 ¡REGALO DÍA ${reward.day}!`, `${reward.label} añadido a tu próxima partida`);
   });
 
-  // Muestra el cofre diario automáticamente una vez al día al abrir la app
-  setTimeout(() => {
-    const st = loadDailyGiftState();
-    if (st.lastClaimDate !== getTodayDateStr() && !game.active) {
-      openDailyGiftModal();
-    }
-  }, 1100);
+  // ==================== PANTALLA INTRO CINEMATOGRÁFICA ====================
+  let introDismissed = false;
+  function dismissIntroScreen() {
+    if (introDismissed) return;
+    introDismissed = true;
+    const introEl = document.getElementById("screenIntro");
+    if (introEl) introEl.classList.add("leaving");
+    setTimeout(() => {
+      showScreen("screenWelcome");
+      if (introEl) introEl.classList.remove("leaving");
+      // Muestra el cofre diario automáticamente una vez al día al entrar a portada
+      setTimeout(() => {
+        const st = loadDailyGiftState();
+        if (st.lastClaimDate !== getTodayDateStr() && !game.active) {
+          openDailyGiftModal();
+        }
+      }, 650);
+    }, 420);
+  }
+
+  const introScreenEl = document.getElementById("screenIntro");
+  if (introScreenEl) {
+    introScreenEl.addEventListener("click", () => {
+      SFX.correct(3);
+      dismissIntroScreen();
+    });
+    if (window.RoyalVFX) window.RoyalVFX.onScreenChange("screenIntro");
+    setTimeout(dismissIntroScreen, 3800);
+  }
+
+  document.querySelector(".welcome-hero")?.addEventListener("click", () => {
+    SFX.fireworks();
+    if (window.RoyalVFX) window.RoyalVFX.onKingCeremony(0.42);
+  });
 
   document.getElementById("btnDailyChallenge")?.addEventListener("click", () => {
     const meta = loadDailyMeta();
@@ -3514,13 +4034,6 @@
     finalizeHabaChoice(false);
   });
 
-  document.getElementById("btnRetrySameAd")?.addEventListener("click", () => {
-    if (isVip) {
-      finalizeWrongChoice("retry_same");
-    } else {
-      requestRewardedLifeline("retry_same");
-    }
-  });
   document.getElementById("btnRetrySwapAd")?.addEventListener("click", () => {
     if (isVip) {
       finalizeWrongChoice("retry_swap");
