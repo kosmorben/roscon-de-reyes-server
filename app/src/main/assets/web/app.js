@@ -3975,7 +3975,6 @@
       dismissIntroScreen();
     });
     if (window.RoyalVFX) window.RoyalVFX.onScreenChange("screenIntro");
-    setTimeout(dismissIntroScreen, 3800);
   }
 
   document.querySelector(".welcome-hero")?.addEventListener("click", () => {
