@@ -494,6 +494,11 @@ def start_match_in_room(room: dict):
     room["turnStartedAt"] = time.time()
     room["lap"] = 1
     room["status"] = "playing"
+    room["readyPlayers"] = set()
+    room["firstReadyAt"] = 0.0
+    room["countdownStartAt"] = 0.0
+    room["rtcSignals"] = []
+    room["rtcSeq"] = 0
     room["finishReason"] = ""
     for seat, p in enumerate(room["players"]):
         p["score"] = 0
@@ -519,6 +524,47 @@ def start_match_in_room(room: dict):
     room["updatedAt"] = time.time()
 
 
+READY_TIMEOUT_SEC = 30.0
+COUNTDOWN_TOTAL_SEC = 3.6
+
+
+def check_room_lifecycle(room: dict) -> bool:
+    """Advances countdown->playing or ready->cancelled(timeout) under LOCK. Returns True if mutated."""
+    now = time.time()
+    status = room.get("status")
+    if status == "ready":
+        ready_set = room.get("readyPlayers") or set()
+        first_at = float(room.get("firstReadyAt") or 0.0)
+        if len(ready_set) == 1 and first_at > 0.0 and (now - first_at) >= READY_TIMEOUT_SEC:
+            room["status"] = "cancelled"
+            room["finishReason"] = "ready_timeout"
+            room["readyPlayers"] = set()
+            room["firstReadyAt"] = 0.0
+            room["countdownStartAt"] = 0.0
+            room["version"] += 1
+            room["updatedAt"] = now
+            room["cond"].notify_all()
+            return True
+    elif status == "countdown":
+        cd_at = float(room.get("countdownStartAt") or 0.0)
+        if cd_at > 0.0 and (now - cd_at) >= COUNTDOWN_TOTAL_SEC:
+            start_match_in_room(room)
+            room["cond"].notify_all()
+            return True
+    return False
+
+
+def _schedule_room_lifecycle_check(code: str, delay_sec: float):
+    def _cb():
+        with LOCK:
+            room = ROOMS.get(code)
+            if room:
+                check_room_lifecycle(room)
+    t = threading.Timer(delay_sec, _cb)
+    t.daemon = True
+    t.start()
+
+
 def serialize_room(room: dict, viewer_pid: str = "") -> dict:
     my_seat = -1
     for i, p in enumerate(room["players"]):
@@ -532,12 +578,25 @@ def serialize_room(room: dict, viewer_pid: str = "") -> dict:
         elapsed = max(0, int(now - room["turnStartedAt"]))
         time_rem = max(0, room["timeLimit"] - elapsed)
 
+    ready_list = sorted(list(room.get("readyPlayers") or set()))
+    first_at = float(room.get("firstReadyAt") or 0.0)
+    ready_rem = 0
+    if room["status"] == "ready" and len(ready_list) == 1 and first_at > 0.0:
+        ready_rem = max(0, int(READY_TIMEOUT_SEC - (now - first_at)))
+
+    cd_at = float(room.get("countdownStartAt") or 0.0)
+    cd_elapsed = max(0.0, now - cd_at) if (room["status"] == "countdown" and cd_at > 0.0) else 0.0
+
     return {
         "roomCode": room["code"],
         "status": room["status"],
         "diff": room["diff"],
         "version": room["version"],
         "mySeat": my_seat,
+        "readyPlayers": ready_list,
+        "readyRemaining": ready_rem,
+        "countdownStartAt": cd_at,
+        "countdownElapsed": round(cd_elapsed, 3),
         "players": [
             {k: v for k, v in p.items() if k != "playerId"}
             for p in room["players"]
@@ -589,11 +648,29 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     if seat < 0:
         return False, "No perteneces a esta sala."
 
+    check_room_lifecycle(room)
+
     if action == "start":
         if len(room["players"]) < 2:
             return False, "Falta el segundo jugador."
+        if room["status"] == "cancelled":
+            return False, "La sala expiró."
         if room["status"] == "ready":
-            start_match_in_room(room)
+            ready_set = room.setdefault("readyPlayers", set())
+            if seat not in ready_set:
+                ready_set.add(seat)
+                now = time.time()
+                if len(ready_set) == 1:
+                    room["firstReadyAt"] = now
+                    room["version"] += 1
+                    room["updatedAt"] = now
+                    _schedule_room_lifecycle_check(room["code"], READY_TIMEOUT_SEC + 0.2)
+                elif len(ready_set) >= 2:
+                    room["status"] = "countdown"
+                    room["countdownStartAt"] = now
+                    room["version"] += 1
+                    room["updatedAt"] = now
+                    _schedule_room_lifecycle_check(room["code"], COUNTDOWN_TOTAL_SEC + 0.05)
         return True, "ok"
 
     if action == "rematch":
@@ -690,6 +767,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
 
     if action == "answer":
         is_correct = bool(payload.get("correct", False))
+        spoken_text = str(payload.get("spokenText") or "").strip()[:80]
         surprise = "none"
         pts = 0
         actor_idx = room["currentPlayerIndex"]
@@ -734,6 +812,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             "letter": letter,
             "surprise": surprise,
             "pts": pts,
+            "spokenText": spoken_text,
         }
         room["version"] += 1
         room["updatedAt"] = time.time()
@@ -898,7 +977,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "status": "waiting", "waitingCount": waiting_count})
             return
 
-        if path == "/api/room/voice":
+        if path == "/api/room/rtc":
             code = (qs.get("code") or [""])[0].upper().strip()
             pid = (qs.get("playerId") or [""])[0]
             since_seq = int((qs.get("since") or ["0"])[0])
@@ -912,14 +991,14 @@ class RosconHandler(BaseHTTPRequestHandler):
                     if p["playerId"] == pid:
                         my_seat = i
                         break
-                vq = room.get("voiceQueue") or []
-                chunks = [c for c in vq if c["seq"] > since_seq and c["seat"] != my_seat]
-                if not chunks:
+                sigs = room.get("rtcSignals") or []
+                pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
+                if not pending:
                     room["cond"].wait(timeout=0.5)
-                    vq = room.get("voiceQueue") or []
-                    chunks = [c for c in vq if c["seq"] > since_seq and c["seat"] != my_seat]
-                last_seq = max((c["seq"] for c in vq), default=since_seq)
-                self.send_json({"ok": True, "chunks": chunks, "lastSeq": last_seq})
+                    sigs = room.get("rtcSignals") or []
+                    pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
+                last_seq = max((s["seq"] for s in sigs), default=since_seq)
+                self.send_json({"ok": True, "signals": pending, "lastSeq": last_seq})
             return
 
         if path == "/api/room/state":
@@ -931,10 +1010,12 @@ class RosconHandler(BaseHTTPRequestHandler):
                 if not room:
                     self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
                     return
+                check_room_lifecycle(room)
                 cond = room["cond"]
-                wait_sec = 0.5 if room.get("status") == "playing" else 1.5
+                wait_sec = 0.5 if room.get("status") in ("playing", "countdown", "ready") else 1.5
                 if room["version"] <= since_v:
                     cond.wait(timeout=wait_sec)
+                    check_room_lifecycle(room)
                 if room["version"] <= since_v:
                     self.send_json({"ok": True, "changed": False, "version": room["version"]})
                 else:
@@ -1038,6 +1119,9 @@ class RosconHandler(BaseHTTPRequestHandler):
                 room["players"].append(make_player_obj(pid, name, cfg["hints"], 1, str(body.get("avatar") or "melchor").strip()))
                 room["excludedKeys"].update(played)
                 room["status"] = "ready"
+                room["readyPlayers"] = set()
+                room["firstReadyAt"] = 0.0
+                room["countdownStartAt"] = 0.0
                 room["version"] += 1
                 room["updatedAt"] = time.time()
                 room["cond"].notify_all()
@@ -1077,6 +1161,9 @@ class RosconHandler(BaseHTTPRequestHandler):
                     room = {
                         "code": code,
                         "status": "ready",
+                        "readyPlayers": set(),
+                        "firstReadyAt": 0.0,
+                        "countdownStartAt": 0.0,
                         "diff": diff,
                         "theme": theme,
                         "players": [
@@ -1129,18 +1216,17 @@ class RosconHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
             return
 
-        if path == "/api/room/voice":
+        if path == "/api/room/rtc":
             code = str(body.get("roomCode") or "").upper().strip()
             pid = str(body.get("playerId") or "").strip()
-            b64 = str(body.get("b64") or "")
-            sr = int(body.get("sr") or 16000)
-            fmt = str(body.get("fmt") or "pcm").strip().lower()
-            if not code or not pid or not b64:
-                self.send_json({"ok": False, "error": "Datos incompletos."}, 400)
+            sig_type = str(body.get("type") or "").strip().lower()
+            payload = body.get("payload")
+            if not code or not pid or sig_type not in ("offer", "answer", "ice") or payload is None:
+                self.send_json({"ok": False, "error": "Señal WebRTC incompleta."}, 400)
                 return
             with LOCK:
                 room = ROOMS.get(code)
-                if not room or room.get("status") != "playing":
+                if not room or room.get("status") not in ("ready", "countdown", "playing"):
                     self.send_json({"ok": False, "error": "Sala no activa."}, 404)
                     return
                 seat = -1
@@ -1148,22 +1234,17 @@ class RosconHandler(BaseHTTPRequestHandler):
                     if p["playerId"] == pid:
                         seat = i
                         break
-                last_ev = room.get("lastEvent") or {}
-                recent_actor = (
-                    last_ev.get("actorIndex") == seat
-                    and (time.time() - float(room.get("updatedAt") or 0)) <= 4.0
-                )
-                if seat < 0 or (seat != room["currentPlayerIndex"] and not recent_actor):
-                    self.send_json({"ok": False, "error": "No es tu turno."}, 403)
+                if seat < 0:
+                    self.send_json({"ok": False, "error": "No perteneces a esta sala."}, 403)
                     return
-                vq = room.setdefault("voiceQueue", [])
-                vseq = int(room.get("voiceSeq", 0)) + 1
-                room["voiceSeq"] = vseq
-                vq.append({"seq": vseq, "seat": seat, "b64": b64, "sr": sr, "fmt": fmt})
-                if len(vq) > 30:
-                    del vq[:-30]
+                sigs = room.setdefault("rtcSignals", [])
+                sseq = int(room.get("rtcSeq", 0)) + 1
+                room["rtcSeq"] = sseq
+                sigs.append({"seq": sseq, "seat": seat, "type": sig_type, "payload": payload})
+                if len(sigs) > 120:
+                    del sigs[:-120]
                 room["cond"].notify_all()
-                self.send_json({"ok": True, "seq": vseq})
+                self.send_json({"ok": True, "seq": sseq})
             return
 
         if path == "/api/room/action":
