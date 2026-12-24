@@ -1,3 +1,5 @@
+import base64
+import io
 import json
 import os
 import random
@@ -9,10 +11,16 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import wave
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+try:
+    import speech_recognition as sr  # type: ignore
+except Exception:
+    sr = None
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "app" / "src" / "main" / "assets" / "web"
@@ -499,6 +507,8 @@ def start_match_in_room(room: dict):
     room["countdownStartAt"] = 0.0
     room["rtcSignals"] = []
     room["rtcSeq"] = 0
+    room["legacyVoiceQueue"] = []
+    room["legacyVoiceSeq"] = 0
     room["tiebreakerActive"] = False
     room["tiebreakerRound"] = 0
     room["tiebreakerLevel"] = 1
@@ -536,15 +546,15 @@ COUNTDOWN_TOTAL_SEC = 3.6
 
 
 def check_room_lifecycle(room: dict) -> bool:
-    """Advances countdown->playing or ready->cancelled(timeout) under LOCK. Returns True if mutated."""
+    """Advances countdown->playing or ready/rematch->cancelled(timeout) under LOCK. Returns True if mutated."""
     now = time.time()
     status = room.get("status")
-    if status == "ready":
+    if status in ("ready", "finished"):
         ready_set = room.get("readyPlayers") or set()
         first_at = float(room.get("firstReadyAt") or 0.0)
         if len(ready_set) == 1 and first_at > 0.0 and (now - first_at) >= READY_TIMEOUT_SEC:
-            room["status"] = "cancelled"
-            room["finishReason"] = "ready_timeout"
+            room["status"] = "rematch_cancelled" if status == "finished" else "cancelled"
+            room["finishReason"] = "rematch_timeout" if status == "finished" else "ready_timeout"
             room["readyPlayers"] = set()
             room["firstReadyAt"] = 0.0
             room["countdownStartAt"] = 0.0
@@ -841,7 +851,36 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     if action == "rematch":
         if len(room["players"]) < 2:
             return False, "Falta el segundo jugador."
-        start_match_in_room(room)
+        if room["status"] in ("cancelled", "rematch_cancelled"):
+            return False, "La revancha fue cancelada."
+        if room["status"] in ("finished", "ready"):
+            ready_set = room.setdefault("readyPlayers", set())
+            if seat not in ready_set:
+                ready_set.add(seat)
+                now = time.time()
+                if len(ready_set) == 1:
+                    room["firstReadyAt"] = now
+                    room["version"] += 1
+                    room["updatedAt"] = now
+                    _schedule_room_lifecycle_check(room["code"], READY_TIMEOUT_SEC + 0.2)
+                elif len(ready_set) >= 2:
+                    room["status"] = "countdown"
+                    room["countdownStartAt"] = now
+                    room["version"] += 1
+                    room["updatedAt"] = now
+                    _schedule_room_lifecycle_check(room["code"], COUNTDOWN_TOTAL_SEC + 0.05)
+        return True, "ok"
+
+    if action == "leave":
+        if room["status"] in ("finished", "ready", "countdown"):
+            room["status"] = "rematch_cancelled" if room["status"] == "finished" else "cancelled"
+            room["finishReason"] = "rematch_declined"
+            room["readyPlayers"] = set()
+            room["firstReadyAt"] = 0.0
+            room["countdownStartAt"] = 0.0
+            room["version"] += 1
+            room["updatedAt"] = time.time()
+            room["cond"].notify_all()
         return True, "ok"
 
     if room["status"] != "playing":
@@ -1225,6 +1264,30 @@ class RosconHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "status": "waiting", "waitingCount": waiting_count})
             return
 
+        if path == "/api/room/legacy_voice":
+            code = (qs.get("code") or [""])[0].upper().strip()
+            pid = (qs.get("playerId") or [""])[0]
+            since_seq = int((qs.get("since") or ["0"])[0])
+            with LOCK:
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
+                    return
+                my_seat = -1
+                for i, p in enumerate(room["players"]):
+                    if p["playerId"] == pid:
+                        my_seat = i
+                        break
+                lq = room.get("legacyVoiceQueue") or []
+                chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
+                if not chunks:
+                    room["cond"].wait(timeout=0.5)
+                    lq = room.get("legacyVoiceQueue") or []
+                    chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
+                last_seq = max((c["seq"] for c in lq), default=since_seq)
+                self.send_json({"ok": True, "chunks": chunks, "lastSeq": last_seq})
+            return
+
         if path == "/api/room/rtc":
             code = (qs.get("code") or [""])[0].upper().strip()
             pid = (qs.get("playerId") or [""])[0]
@@ -1260,7 +1323,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                     return
                 check_room_lifecycle(room)
                 cond = room["cond"]
-                wait_sec = 0.5 if room.get("status") in ("playing", "countdown", "ready") else 1.5
+                wait_sec = 0.5 if room.get("status") in ("playing", "countdown", "ready", "finished") else 1.5
                 if room["version"] <= since_v:
                     cond.wait(timeout=wait_sec)
                     check_room_lifecycle(room)
@@ -1464,6 +1527,77 @@ class RosconHandler(BaseHTTPRequestHandler):
             self.send_json({"ok": True})
             return
 
+        if path == "/api/room/legacy_turn_audio":
+            code = str(body.get("roomCode") or "").upper().strip()
+            pid = str(body.get("playerId") or "").strip()
+            b64 = str(body.get("b64") or "")
+            raw_lang = str(body.get("lang") or body.get("langCode") or "es-ES").strip()
+            locale = resolve_speech_locale(raw_lang)
+            if not code or not pid or not b64:
+                self.send_json({"ok": False, "error": "Audio incompleto."}, 400)
+                return
+            try:
+                wav_bytes = base64.b64decode(b64)
+            except Exception:
+                self.send_json({"ok": False, "error": "Base64 inválido."}, 400)
+                return
+
+            with LOCK:
+                room = ROOMS.get(code)
+                if not room or room.get("status") != "playing":
+                    self.send_json({"ok": False, "error": "Sala no activa."}, 404)
+                    return
+                seat = -1
+                for i, p in enumerate(room["players"]):
+                    if p["playerId"] == pid:
+                        seat = i
+                        break
+                if seat < 0 or seat != room["currentPlayerIndex"]:
+                    self.send_json({"ok": False, "error": "No es tu turno."}, 403)
+                    return
+                # 1) Entregar el WAV al rival inmediatamente para reproducirlo en su altavoz
+                lq = room.setdefault("legacyVoiceQueue", [])
+                lseq = int(room.get("legacyVoiceSeq", 0)) + 1
+                room["legacyVoiceSeq"] = lseq
+                lq.append({"seq": lseq, "seat": seat, "b64": b64, "fmt": "wav"})
+                if len(lq) > 20:
+                    del lq[:-20]
+                room["cond"].notify_all()
+
+            # 2) Transcribir en el idioma activo de la partida (es-ES, en-US, fr-FR, de-DE, pt-PT, it-IT)
+            candidates = transcribe_wav_bytes(wav_bytes, lang=locale)
+            if not candidates:
+                self.send_json({"ok": True, "transcript": "", "lang": locale, "outcome": "empty"})
+                return
+
+            with LOCK:
+                room = ROOMS.get(code)
+                if not room or room.get("status") != "playing":
+                    self.send_json({"ok": False, "error": "Sala no activa."}, 404)
+                    return
+                if seat != room["currentPlayerIndex"]:
+                    self.send_json({"ok": True, "transcript": candidates[0], "lang": locale, "outcome": "stale", "room": serialize_room(room, pid)})
+                    return
+                cur_item = room["items"][room["currentIndex"]]
+                action_kind, is_correct, primary_text = evaluate_legacy_transcripts(candidates, cur_item["q"], locale)
+                if action_kind == "pass":
+                    ok, msg = apply_room_action(room, pid, "pass", {})
+                    outcome = "pass"
+                elif action_kind == "hint":
+                    ok, msg = apply_room_action(room, pid, "hint", {})
+                    outcome = "hint"
+                else:
+                    ok, msg = apply_room_action(room, pid, "answer", {"correct": is_correct, "spokenText": primary_text})
+                    outcome = "correct" if is_correct else "wrong"
+                room["cond"].notify_all()
+                self.send_json({
+                    "ok": ok,
+                    "transcript": primary_text,
+                    "outcome": outcome,
+                    "room": serialize_room(room, pid),
+                })
+            return
+
         if path == "/api/room/rtc":
             code = str(body.get("roomCode") or "").upper().strip()
             pid = str(body.get("playerId") or "").strip()
@@ -1556,6 +1690,183 @@ class RosconHandler(BaseHTTPRequestHandler):
             return
 
         self.send_json({"ok": False, "error": "Not found"}, 404)
+
+
+def _levenshtein(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    if len(a) < len(b):
+        a, b = b, a
+    if not b:
+        return len(a)
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        curr = [i]
+        for j, cb in enumerate(b, 1):
+            cost = 0 if ca == cb else 1
+            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
+
+
+LANG_TO_LOCALE = {
+    "es": "es-ES",
+    "en": "en-US",
+    "fr": "fr-FR",
+    "de": "de-DE",
+    "pt": "pt-PT",
+    "it": "it-IT",
+}
+
+
+def resolve_speech_locale(raw_lang: str) -> str:
+    s = str(raw_lang or "").strip()
+    if not s:
+        return "es-ES"
+    short = s.split("-", 1)[0].split("_", 1)[0].lower()
+    if "-" in s or "_" in s:
+        return s.replace("_", "-")
+    return LANG_TO_LOCALE.get(short, "es-ES")
+
+
+def _strip_articles(s: str, locale: str = "es-ES") -> str:
+    short = locale.split("-", 1)[0].lower()
+    if short == "en":
+        return re.sub(r"^(the|a|an)\s+", "", s).strip()
+    if short == "fr":
+        return re.sub(r"^(le|la|les|un|une|des|l)\s+", "", s).strip()
+    if short == "de":
+        return re.sub(r"^(der|die|das|ein|eine|einen|einem|einer)\s+", "", s).strip()
+    if short == "pt":
+        return re.sub(r"^(o|a|os|as|um|uma|uns|umas)\s+", "", s).strip()
+    if short == "it":
+        return re.sub(r"^(il|lo|la|i|gli|le|un|uno|una)\s+", "", s).strip()
+    return re.sub(r"^(el|la|los|las|un|una|unos|unas|lo|al|del)\s+", "", s).strip()
+
+
+def evaluate_legacy_transcripts(candidates: list[str], q: dict, locale: str = "es-ES") -> tuple[str, bool, str]:
+    primary = str(candidates[0] or "").strip() if candidates else ""
+    pass_cmds = {
+        "paso", "pasar", "siguiente", "pasa", "paso palabra", "pasapalabra",
+        "pass", "pas", "paz", "past", "path", "passed", "skip", "next", "i pass", "pass word",
+        "passe", "passer", "suivant", "je passe", "mot suivant",
+        "weiter", "uberspringen", "nachstes", "ich passe",
+        "passar", "proximo", "pular", "passo palavra",
+        "passa", "avanti", "salta", "prossimo", "passo parola",
+    }
+    hint_cmds = {
+        "pista", "ayuda", "dame una pista", "comodin",
+        "hint", "clue", "help", "give me a hint",
+        "indice", "aide", "donne moi un indice",
+        "tipp", "hinweis", "hilfe", "gib mir einen tipp",
+        "dica", "ajuda", "da me uma dica",
+        "indizio", "aiuto", "dammi un indizio", "suggerimento",
+    }
+
+    for raw in candidates:
+        n = norm_es(raw)
+        if n in pass_cmds or n.startswith("paso ") or "paso palabra" in n:
+            return "pass", False, primary
+        if n in hint_cmds:
+            return "hint", False, primary
+
+    targets = [q.get("Answer", "")] + list(q.get("AcceptedVariants") or [])
+    norm_targets = []
+    for t in targets:
+        nt = norm_es(t)
+        if nt:
+            norm_targets.append(nt)
+            stripped = _strip_articles(nt, locale)
+            if stripped:
+                norm_targets.append(stripped)
+
+    for raw in candidates:
+        nr = norm_es(raw)
+        if not nr:
+            continue
+        variants = [nr, _strip_articles(nr, locale)]
+        for v in variants:
+            if not v:
+                continue
+            for tgt in norm_targets:
+                if v == tgt:
+                    return "answer", True, raw.strip()
+                if len(tgt) >= 5 and _levenshtein(v, tgt) <= 1:
+                    return "answer", True, raw.strip()
+                if len(tgt) >= 4 and (v == tgt + "s" or v + "s" == tgt or v == tgt + "es" or v + "es" == tgt):
+                    return "answer", True, raw.strip()
+
+    return "answer", False, primary
+
+
+def transcribe_wav_bytes(wav_bytes: bytes, lang: str = "es-ES") -> list[str]:
+    if not wav_bytes or len(wav_bytes) < 512:
+        return []
+    pcm_data = b""
+    sample_rate = 16000
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sample_rate = wf.getframerate() or 16000
+            pcm_data = wf.readframes(wf.getnframes())
+    except Exception:
+        if len(wav_bytes) > 44 and wav_bytes[:4] == b"RIFF":
+            pcm_data = wav_bytes[44:]
+        else:
+            pcm_data = wav_bytes
+
+    if len(pcm_data) >= 1000:
+        try:
+            # Google Web Speech API v2 acepta PCM L16 directo sin necesidad de binario FLAC
+            gkey = base64.b64decode("QUl6YVN5QldOS196RE5hSm1wN0N2bXdfWTM4bG9XSE1xQmU5TFRj").decode("ascii")
+            qs = urllib.parse.urlencode({"output": "json", "lang": lang, "key": gkey})
+            url = f"https://www.google.com/speech-api/v2/recognize?{qs}"
+            req = urllib.request.Request(
+                url,
+                data=pcm_data,
+                headers={"Content-Type": f"audio/l16; rate={sample_rate}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                raw_text = resp.read().decode("utf-8", errors="ignore")
+            out = []
+            for line in raw_text.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                for res in obj.get("result") or []:
+                    for alt in res.get("alternative") or []:
+                        t = str(alt.get("transcript") or "").strip()
+                        if t and t not in out:
+                            out.append(t)
+            if out:
+                return out
+        except Exception:
+            pass
+
+    if sr is not None:
+        try:
+            rec = sr.Recognizer()
+            with sr.AudioFile(io.BytesIO(wav_bytes)) as source:
+                audio = rec.record(source)
+            res = rec.recognize_google(audio, language=lang, show_all=True)
+            if isinstance(res, dict):
+                out = []
+                for alt in res.get("alternative") or []:
+                    t = str(alt.get("transcript") or "").strip()
+                    if t and t not in out:
+                        out.append(t)
+                if out:
+                    return out
+            elif isinstance(res, str) and res.strip():
+                return [res.strip()]
+        except Exception:
+            pass
+
+    return []
 
 
 def main():
