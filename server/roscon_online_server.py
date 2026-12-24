@@ -915,7 +915,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                 vq = room.get("voiceQueue") or []
                 chunks = [c for c in vq if c["seq"] > since_seq and c["seat"] != my_seat]
                 if not chunks:
-                    room["cond"].wait(timeout=2.5)
+                    room["cond"].wait(timeout=0.5)
                     vq = room.get("voiceQueue") or []
                     chunks = [c for c in vq if c["seq"] > since_seq and c["seat"] != my_seat]
                 last_seq = max((c["seq"] for c in vq), default=since_seq)
@@ -932,8 +932,9 @@ class RosconHandler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
                     return
                 cond = room["cond"]
+                wait_sec = 0.5 if room.get("status") == "playing" else 1.5
                 if room["version"] <= since_v:
-                    cond.wait(timeout=3.5)
+                    cond.wait(timeout=wait_sec)
                 if room["version"] <= since_v:
                     self.send_json({"ok": True, "changed": False, "version": room["version"]})
                 else:
