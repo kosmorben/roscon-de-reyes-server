@@ -443,12 +443,14 @@ def make_room_code() -> str:
     return "".join(random.choice(CODE_CHARS) for _ in range(5))
 
 
-def make_player_obj(pid: str, name: str, hints: int, seat: int) -> dict:
+def make_player_obj(pid: str, name: str, hints: int, seat: int, avatar: str = "melchor") -> dict:
     clean_name = (name or f"Jugador {seat + 1}").strip()[:18] or f"Jugador {seat + 1}"
+    clean_avatar = (avatar or "melchor").strip()[:24] or "melchor"
     return {
         "playerId": pid,
         "id": seat,
         "name": clean_name,
+        "avatar": clean_avatar,
         "score": 0,
         "correct": 0,
         "wrong": 0,
@@ -586,6 +588,13 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             break
     if seat < 0:
         return False, "No perteneces a esta sala."
+
+    if action == "start":
+        if len(room["players"]) < 2:
+            return False, "Falta el segundo jugador."
+        if room["status"] == "ready":
+            start_match_in_room(room)
+        return True, "ok"
 
     if action == "rematch":
         if len(room["players"]) < 2:
@@ -889,6 +898,30 @@ class RosconHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "status": "waiting", "waitingCount": waiting_count})
             return
 
+        if path == "/api/room/voice":
+            code = (qs.get("code") or [""])[0].upper().strip()
+            pid = (qs.get("playerId") or [""])[0]
+            since_seq = int((qs.get("since") or ["0"])[0])
+            with LOCK:
+                room = ROOMS.get(code)
+                if not room:
+                    self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
+                    return
+                my_seat = -1
+                for i, p in enumerate(room["players"]):
+                    if p["playerId"] == pid:
+                        my_seat = i
+                        break
+                vq = room.get("voiceQueue") or []
+                chunks = [c for c in vq if c["seq"] > since_seq and c["seat"] != my_seat]
+                if not chunks:
+                    room["cond"].wait(timeout=2.5)
+                    vq = room.get("voiceQueue") or []
+                    chunks = [c for c in vq if c["seq"] > since_seq and c["seat"] != my_seat]
+                last_seq = max((c["seq"] for c in vq), default=since_seq)
+                self.send_json({"ok": True, "chunks": chunks, "lastSeq": last_seq})
+            return
+
         if path == "/api/room/state":
             code = (qs.get("code") or [""])[0].upper().strip()
             pid = (qs.get("playerId") or [""])[0]
@@ -907,30 +940,20 @@ class RosconHandler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "changed": True, "room": serialize_room(room, pid)})
             return
 
-        # Static web + audio + data for browser Player 2 testing
-        if path == "/" or path == "/index.html":
-            self.serve_file(WEB_DIR / "index.html")
+        # API-only mode: never serve the legacy web game or static assets
+        if path == "/" or path == "/health":
+            self.send_json({
+                "status": "ok",
+                "service": "Roscon de Reyes API",
+                "message": "El juego solo está disponible en la app oficial de Android."
+            })
             return
-        if path in ("/privacidad", "/privacy", "/privacy_policy.html"):
-            self.serve_file(BASE_DIR / "store_kit" / "privacy_policy.html")
-            return
-        if path.startswith("/voice/"):
-            fname = Path(path).name
-            self.serve_file(VOICE_DIR / fname)
-            return
-        if path.startswith("/data/"):
-            fname = Path(path).name
-            if fname.endswith(".json"):
-                self.serve_file(DATA_DIR / fname)
-                return
-        rel = path.lstrip("/")
-        if rel and ".." not in rel:
-            cand = WEB_DIR / rel
-            if cand.exists() and cand.is_file():
-                self.serve_file(cand)
-                return
 
-        self.send_json({"ok": False, "error": "Not found"}, 404)
+        self.send_json({
+            "ok": False,
+            "service": "Roscon de Reyes API",
+            "error": "Acceso web deshabilitado. Usa la app oficial de Android."
+        }, 404)
 
     def do_POST(self):
         parsed = urlparse(self.path)
@@ -951,6 +974,7 @@ class RosconHandler(BaseHTTPRequestHandler):
         if path == "/api/room/create":
             pid = str(body.get("playerId") or "").strip()
             name = str(body.get("name") or "Jugador 1").strip()
+            avatar = str(body.get("avatar") or "melchor").strip()
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
             theme = str(body.get("theme") or DEFAULT_THEME).strip()
             if theme not in THEMES_MAP:
@@ -968,7 +992,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                     "status": "waiting",
                     "diff": diff,
                     "theme": theme,
-                    "players": [make_player_obj(pid, name, cfg["hints"], 0)],
+                    "players": [make_player_obj(pid, name, cfg["hints"], 0, avatar)],
                     "excludedKeys": played,
                     "items": [],
                     "prizeIndex": -1,
@@ -1010,9 +1034,11 @@ class RosconHandler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "Esta sala ya está llena."}, 409)
                     return
                 cfg = DIFF_CONFIG.get(room["diff"], DIFF_CONFIG["facil"])
-                room["players"].append(make_player_obj(pid, name, cfg["hints"], 1))
+                room["players"].append(make_player_obj(pid, name, cfg["hints"], 1, str(body.get("avatar") or "melchor").strip()))
                 room["excludedKeys"].update(played)
-                start_match_in_room(room)
+                room["status"] = "ready"
+                room["version"] += 1
+                room["updatedAt"] = time.time()
                 room["cond"].notify_all()
                 self.send_json({"ok": True, "room": serialize_room(room, pid)})
             return
@@ -1020,6 +1046,7 @@ class RosconHandler(BaseHTTPRequestHandler):
         if path == "/api/matchmake":
             pid = str(body.get("playerId") or "").strip()
             name = str(body.get("name") or "Jugador").strip()
+            avatar = str(body.get("avatar") or "melchor").strip()
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
             theme = str(body.get("theme") or DEFAULT_THEME).strip()
             if theme not in THEMES_MAP:
@@ -1048,12 +1075,12 @@ class RosconHandler(BaseHTTPRequestHandler):
                     cfg = DIFF_CONFIG[diff]
                     room = {
                         "code": code,
-                        "status": "waiting",
+                        "status": "ready",
                         "diff": diff,
                         "theme": theme,
                         "players": [
-                            make_player_obj(partner["playerId"], partner["name"], cfg["hints"], 0),
-                            make_player_obj(pid, name, cfg["hints"], 1),
+                            make_player_obj(partner["playerId"], partner["name"], cfg["hints"], 0, partner.get("avatar", "melchor")),
+                            make_player_obj(pid, name, cfg["hints"], 1, avatar),
                         ],
                         "excludedKeys": set(partner["playedKeys"]) | played,
                         "items": [],
@@ -1073,7 +1100,6 @@ class RosconHandler(BaseHTTPRequestHandler):
                         "updatedAt": time.time(),
                         "cond": threading.Condition(LOCK),
                     }
-                    start_match_in_room(room)
                     ROOMS[code] = room
                     partner["matchedRoomCode"] = code
                     if pid in QUEUE:
@@ -1084,6 +1110,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                 QUEUE[pid] = {
                     "playerId": pid,
                     "name": name,
+                    "avatar": avatar,
                     "diff": diff,
                     "theme": theme,
                     "playedKeys": played,
@@ -1099,6 +1126,43 @@ class RosconHandler(BaseHTTPRequestHandler):
             with LOCK:
                 QUEUE.pop(pid, None)
             self.send_json({"ok": True})
+            return
+
+        if path == "/api/room/voice":
+            code = str(body.get("roomCode") or "").upper().strip()
+            pid = str(body.get("playerId") or "").strip()
+            b64 = str(body.get("b64") or "")
+            sr = int(body.get("sr") or 16000)
+            fmt = str(body.get("fmt") or "pcm").strip().lower()
+            if not code or not pid or not b64:
+                self.send_json({"ok": False, "error": "Datos incompletos."}, 400)
+                return
+            with LOCK:
+                room = ROOMS.get(code)
+                if not room or room.get("status") != "playing":
+                    self.send_json({"ok": False, "error": "Sala no activa."}, 404)
+                    return
+                seat = -1
+                for i, p in enumerate(room["players"]):
+                    if p["playerId"] == pid:
+                        seat = i
+                        break
+                last_ev = room.get("lastEvent") or {}
+                recent_actor = (
+                    last_ev.get("actorIndex") == seat
+                    and (time.time() - float(room.get("updatedAt") or 0)) <= 4.0
+                )
+                if seat < 0 or (seat != room["currentPlayerIndex"] and not recent_actor):
+                    self.send_json({"ok": False, "error": "No es tu turno."}, 403)
+                    return
+                vq = room.setdefault("voiceQueue", [])
+                vseq = int(room.get("voiceSeq", 0)) + 1
+                room["voiceSeq"] = vseq
+                vq.append({"seq": vseq, "seat": seat, "b64": b64, "sr": sr, "fmt": fmt})
+                if len(vq) > 30:
+                    del vq[:-30]
+                room["cond"].notify_all()
+                self.send_json({"ok": True, "seq": vseq})
             return
 
         if path == "/api/room/action":
