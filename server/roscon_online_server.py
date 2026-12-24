@@ -499,6 +499,13 @@ def start_match_in_room(room: dict):
     room["countdownStartAt"] = 0.0
     room["rtcSignals"] = []
     room["rtcSeq"] = 0
+    room["tiebreakerActive"] = False
+    room["tiebreakerRound"] = 0
+    room["tiebreakerLevel"] = 1
+    room["tiebreakerLevelLabel"] = "Nivel 1"
+    room["tiebreakerQueue"] = []
+    room["tiebreakerResults"] = [None, None]
+    room["tiebreakerWinnerSeat"] = -1
     room["finishReason"] = ""
     for seat, p in enumerate(room["players"]):
         p["score"] = 0
@@ -597,6 +604,12 @@ def serialize_room(room: dict, viewer_pid: str = "") -> dict:
         "readyRemaining": ready_rem,
         "countdownStartAt": cd_at,
         "countdownElapsed": round(cd_elapsed, 3),
+        "tiebreakerActive": bool(room.get("tiebreakerActive", False)),
+        "tiebreakerRound": int(room.get("tiebreakerRound", 0)),
+        "tiebreakerLevel": int(room.get("tiebreakerLevel", 1)),
+        "tiebreakerLevelLabel": str(room.get("tiebreakerLevelLabel") or "Nivel 1"),
+        "tiebreakerResults": list(room.get("tiebreakerResults") or [None, None]),
+        "tiebreakerWinnerSeat": int(room.get("tiebreakerWinnerSeat", -1)),
         "players": [
             {k: v for k, v in p.items() if k != "playerId"}
             for p in room["players"]
@@ -616,7 +629,150 @@ def serialize_room(room: dict, viewer_pid: str = "") -> dict:
     }
 
 
-def advance_turn_in_room(room: dict, pass_player: bool):
+def _pick_tiebreaker_questions(room: dict, round_num: int) -> tuple[list, int, str]:
+    """Picks 2 fresh unused questions (1 for P1, 1 for P2) with progressive difficulty."""
+    if round_num == 1:
+        level_num = 2
+        level_label = "Nivel 2"
+        pref_diffs = ("normal", "dificil", "facil")
+    elif round_num == 2:
+        level_num = 3
+        level_label = "Nivel 3"
+        pref_diffs = ("dificil", "normal", "facil")
+    else:
+        level_num = 4
+        level_label = "Nivel Máximo"
+        pref_diffs = ("dificil", "normal", "facil")
+
+    excluded = set(room.get("excludedKeys") or set())
+    banned_answers = set()
+    banned_ids = set()
+    for k in excluded:
+        ks = str(k)
+        if ks.startswith("ans:"):
+            banned_answers.add(ks[4:])
+        elif ks.startswith("id:"):
+            banned_ids.add(ks[3:])
+        elif "|" in ks:
+            banned_answers.add(ks.split("|", 1)[1])
+    for it in (room.get("items") or []):
+        q = it.get("q") or {}
+        na = norm_es(q.get("Answer", ""))
+        if na:
+            banned_answers.add(na)
+        if q.get("Id"):
+            banned_ids.add(str(q["Id"]))
+
+    voiced = get_voiced_keys()
+    theme_by_l = load_theme_by_letter(room.get("theme", DEFAULT_THEME))
+    all_candidates = []
+    seen_ids = set()
+    for source in (theme_by_l, GLOBAL_BY_LETTER):
+        for l in ROSCO_LETTERS:
+            for q in source.get(l, []):
+                qid = str(q.get("Id") or "")
+                na = norm_es(q.get("Answer", ""))
+                if not na or na in banned_answers:
+                    continue
+                if question_key(q) in excluded:
+                    continue
+                if qid and (qid in banned_ids or qid in seen_ids):
+                    continue
+                if qid:
+                    seen_ids.add(qid)
+                all_candidates.append(q)
+
+    picked = []
+    picked_letters = set()
+    cur_letter = ""
+    cur_items = room.get("items") or []
+    cur_idx = int(room.get("currentIndex", -1))
+    if 0 <= cur_idx < len(cur_items):
+        cur_letter = str((cur_items[cur_idx].get("q") or {}).get("Letter") or "")
+    for diff_name in pref_diffs:
+        if len(picked) >= 2:
+            break
+        tier = [q for q in all_candidates if str(q.get("Difficulty", "facil")).lower() == diff_name]
+        if round_num >= 3 and diff_name == "dificil":
+            # Prefer longer/harder words on max level rounds
+            tier.sort(key=lambda x: len(str(x.get("Answer", ""))), reverse=True)
+            tier = tier[: max(12, len(tier) // 2)]
+        random.shuffle(tier)
+        # Prefer voiced questions first
+        tier.sort(key=lambda x: 0 if sanitize_key(x.get("Id", "")) in voiced else 1)
+        for q in tier:
+            na = norm_es(q.get("Answer", ""))
+            if na in banned_answers:
+                continue
+            if len(picked) == 0 and cur_letter and q.get("Letter") == cur_letter and len(tier) > 4:
+                continue
+            if len(picked) == 1 and q.get("Letter") in picked_letters and len(tier) > 4:
+                continue
+            picked.append(q)
+            picked_letters.add(q.get("Letter"))
+            banned_answers.add(na)
+            excluded.add(question_key(q))
+            if q.get("Id"):
+                banned_ids.add(str(q["Id"]))
+            if len(picked) >= 2:
+                break
+
+    if len(picked) < 2:
+        # Ultra-safe fallback if bank is nearly exhausted
+        fallback_pool = [q for l in ROSCO_LETTERS for q in GLOBAL_BY_LETTER.get(l, [])]
+        random.shuffle(fallback_pool)
+        for q in fallback_pool:
+            if len(picked) >= 2:
+                break
+            if q not in picked:
+                picked.append(q)
+
+    room["excludedKeys"] = excluded
+    return picked, level_num, level_label
+
+
+def _load_tiebreaker_slot(room: dict, seat: int) -> int:
+    """Places seat's tiebreaker question into its matching letter slot on room['items'] and focuses it."""
+    q_list = room.get("tiebreakerQueue") or []
+    if seat < 0 or seat >= len(q_list):
+        return room.get("currentIndex", 0)
+    tb_item = q_list[seat]
+    letter = (tb_item.get("q") or {}).get("Letter", "A")
+    target_idx = 0
+    for i, it in enumerate(room.get("items") or []):
+        if (it.get("q") or {}).get("Letter") == letter:
+            target_idx = i
+            break
+    if 0 <= target_idx < len(room["items"]):
+        room["items"][target_idx] = tb_item
+    room["currentIndex"] = target_idx
+    room["currentPlayerIndex"] = seat
+    room["turnStartedAt"] = time.time()
+    return target_idx
+
+
+def start_tiebreaker_round(room: dict, round_num: int):
+    qs, level_num, level_label = _pick_tiebreaker_questions(room, round_num)
+    tb_items = [
+        {
+            "q": q,
+            "status": "pending",
+            "revealed": [0] if q.get("Mode") == "StartsWith" else [],
+            "isTiebreaker": True,
+        }
+        for q in qs
+    ]
+    room["tiebreakerActive"] = True
+    room["tiebreakerRound"] = round_num
+    room["tiebreakerLevel"] = level_num
+    room["tiebreakerLevelLabel"] = level_label
+    room["tiebreakerQueue"] = tb_items
+    room["tiebreakerResults"] = [None, None]
+    _load_tiebreaker_slot(room, 0)
+
+
+def advance_turn_in_room(room: dict, pass_player: bool) -> dict:
+    """Advances normal rosco turn. Returns metadata dict (e.g. tiebreakerStarted)."""
     items = room["items"]
     total = len(items)
     next_idx = -1
@@ -628,15 +784,24 @@ def advance_turn_in_room(room: dict, pass_player: bool):
             wrapped = (room["currentIndex"] + step) >= total
             break
     if next_idx == -1:
+        # All 24 rosco questions resolved -> check for tie on correct answers!
+        if len(room["players"]) >= 2 and room["players"][0]["correct"] == room["players"][1]["correct"]:
+            start_tiebreaker_round(room, 1)
+            return {
+                "tiebreakerStarted": True,
+                "tiebreakerRound": 1,
+                "tiebreakerLevelLabel": room["tiebreakerLevelLabel"],
+            }
         room["status"] = "finished"
         room["finishReason"] = "completed"
-        return
+        return {}
     if wrapped:
         room["lap"] += 1
     room["currentIndex"] = next_idx
     if len(room["players"]) > 1 and pass_player:
         room["currentPlayerIndex"] = (room["currentPlayerIndex"] + 1) % len(room["players"])
     room["turnStartedAt"] = time.time()
+    return {}
 
 
 def apply_room_action(room: dict, player_id: str, action: str, payload: dict) -> tuple[bool, str]:
@@ -713,6 +878,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     letter = item["q"]["Letter"]
 
     if action == "select":
+        if room.get("tiebreakerActive"):
+            return False, "En desempate no se puede cambiar de letra."
         idx = int(payload.get("index", -1))
         if 0 <= idx < len(room["items"]) and room["items"][idx]["status"] in ("pending", "passed"):
             room["currentIndex"] = idx
@@ -745,21 +912,95 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         room["updatedAt"] = time.time()
         return True, "ok"
 
+    # ---- MODO DESEMPATE (PENALTIS: 1 PREGUNTA CADA UNO POR RONDA) ----
+    if room.get("tiebreakerActive"):
+        if action in ("pass", "timeout", "answer"):
+            is_correct = bool(payload.get("correct", False)) if action == "answer" else False
+            spoken_text = str(payload.get("spokenText") or "").strip()[:80]
+            actor_idx = room["currentPlayerIndex"]
+            prev_idx = room["currentIndex"]
+            pts = 0
+            if is_correct:
+                item["status"] = "correct"
+                actor["correct"] += 1
+                actor["streak"] += 1
+                actor["bestStreak"] = max(actor["bestStreak"], actor["streak"])
+                pts = 150
+                actor["score"] += pts
+                ev_type = "correct"
+            else:
+                item["status"] = "wrong"
+                actor["wrong"] += 1
+                actor["streak"] = 0
+                ev_type = "wrong"
+
+            tb_res = room.setdefault("tiebreakerResults", [None, None])
+            if 0 <= actor_idx < len(tb_res):
+                tb_res[actor_idx] = is_correct
+
+            cur_round = int(room.get("tiebreakerRound", 1))
+            tb_next_round = 0
+            tb_next_label = ""
+            if actor_idx == 0:
+                # Siempre darle turno al Jugador 2 en la misma ronda (regla justa de penaltis)
+                _load_tiebreaker_slot(room, 1)
+            else:
+                # Ambos jugadores ya respondieron su pregunta de esta ronda
+                r0 = bool(tb_res[0])
+                r1 = bool(tb_res[1])
+                if r0 != r1:
+                    room["tiebreakerWinnerSeat"] = 0 if r0 else 1
+                    room["status"] = "finished"
+                    room["finishReason"] = "tiebreaker_win"
+                else:
+                    # Siguen empatados -> siguiente ronda subiendo nivel
+                    start_tiebreaker_round(room, cur_round + 1)
+                    tb_next_round = cur_round + 1
+                    tb_next_label = room["tiebreakerLevelLabel"]
+
+            room["eventSeq"] += 1
+            room["lastEvent"] = {
+                "seq": room["eventSeq"],
+                "type": ev_type,
+                "index": prev_idx,
+                "actorIndex": actor_idx,
+                "actorName": actor["name"],
+                "letter": letter,
+                "surprise": "none",
+                "pts": pts,
+                "streak": actor["streak"],
+                "spokenText": spoken_text,
+                "tiebreaker": True,
+                "tiebreakerRound": cur_round,
+                "tiebreakerNextRound": tb_next_round,
+                "tiebreakerNextLabel": tb_next_label,
+            }
+            room["version"] += 1
+            room["updatedAt"] = time.time()
+            return True, "ok"
+        return False, f"Acción desconocida: {action}"
+
+    # ---- MODO ROSCO NORMAL (1 PREGUNTA POR TURNO: CAMBIA SIEMPRE AL RIVAL) ----
     if action in ("pass", "timeout"):
         if item["status"] in ("pending", "passed"):
             item["status"] = "passed"
         actor["streak"] = 0
         actor_idx = room["currentPlayerIndex"]
-        advance_turn_in_room(room, pass_player=True)
+        prev_idx = room["currentIndex"]
+        adv_meta = advance_turn_in_room(room, pass_player=True)
         room["eventSeq"] += 1
         room["lastEvent"] = {
             "seq": room["eventSeq"],
             "type": action,
+            "index": prev_idx,
             "actorIndex": actor_idx,
             "actorName": actor["name"],
             "letter": letter,
             "surprise": "none",
             "pts": 0,
+            "tiebreakerStarted": bool(adv_meta.get("tiebreakerStarted")),
+            "tiebreakerRound": int(adv_meta.get("tiebreakerRound", 0)),
+            "tiebreakerLevelLabel": str(adv_meta.get("tiebreakerLevelLabel") or ""),
         }
         room["version"] += 1
         room["updatedAt"] = time.time()
@@ -771,6 +1012,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         surprise = "none"
         pts = 0
         actor_idx = room["currentPlayerIndex"]
+        prev_idx = room["currentIndex"]
 
         if is_correct:
             item["status"] = "correct"
@@ -789,7 +1031,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
                 pts = max(0, pts - 75)
                 surprise = "haba"
             actor["score"] += pts
-            advance_turn_in_room(room, pass_player=False)
+            # Regla 1 pregunta por turno: cambia siempre al rival aunque acierte
+            adv_meta = advance_turn_in_room(room, pass_player=True)
             ev_type = "correct"
         else:
             item["status"] = "wrong"
@@ -800,19 +1043,24 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
                 actor["foundHaba"] = True
                 actor["score"] = max(0, actor["score"] - 75)
                 surprise = "haba"
-            advance_turn_in_room(room, pass_player=True)
+            adv_meta = advance_turn_in_room(room, pass_player=True)
             ev_type = "wrong"
 
         room["eventSeq"] += 1
         room["lastEvent"] = {
             "seq": room["eventSeq"],
             "type": ev_type,
+            "index": prev_idx,
             "actorIndex": actor_idx,
             "actorName": actor["name"],
             "letter": letter,
             "surprise": surprise,
             "pts": pts,
+            "streak": actor["streak"],
             "spokenText": spoken_text,
+            "tiebreakerStarted": bool(adv_meta.get("tiebreakerStarted")),
+            "tiebreakerRound": int(adv_meta.get("tiebreakerRound", 0)),
+            "tiebreakerLevelLabel": str(adv_meta.get("tiebreakerLevelLabel") or ""),
         }
         room["version"] += 1
         room["updatedAt"] = time.time()
