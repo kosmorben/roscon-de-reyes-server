@@ -1004,6 +1004,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             pts = 0
             if is_correct:
                 item["status"] = "correct"
+                item["playerIndex"] = actor_idx
                 actor["correct"] += 1
                 actor["streak"] += 1
                 actor["bestStreak"] = max(actor["bestStreak"], actor["streak"])
@@ -1012,6 +1013,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
                 ev_type = "correct"
             else:
                 item["status"] = "wrong"
+                item["playerIndex"] = actor_idx
                 actor["wrong"] += 1
                 actor["streak"] = 0
                 ev_type = "wrong"
@@ -1098,10 +1100,13 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
 
         if is_correct:
             item["status"] = "correct"
+            item["playerIndex"] = actor_idx
             actor["correct"] += 1
             actor["streak"] += 1
             actor["bestStreak"] = max(actor["bestStreak"], actor["streak"])
-            pts = max(40, 100 - max(0, len(item["revealed"]) - 1) * 20) + min(125, (actor["streak"] - 1) * 25)
+            base_pts = max(40, 100 - max(0, len(item["revealed"]) - 1) * 20) + min(125, (actor["streak"] - 1) * 25)
+            streak_mult = 5 if actor["streak"] >= 10 else (3 if actor["streak"] >= 5 else (2 if actor["streak"] >= 3 else 1))
+            pts = base_pts * streak_mult
             if room["currentIndex"] == room["prizeIndex"] and not room["prizeFound"]:
                 room["prizeFound"] = True
                 actor["foundKing"] = True
@@ -1118,6 +1123,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             ev_type = "correct"
         else:
             item["status"] = "wrong"
+            item["playerIndex"] = actor_idx
             actor["wrong"] += 1
             actor["streak"] = 0
             if room["currentIndex"] == room["habaIndex"] and not room["habaFound"]:
