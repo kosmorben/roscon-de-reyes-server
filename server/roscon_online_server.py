@@ -1794,6 +1794,105 @@ def _strip_articles(s: str, locale: str = "es-ES") -> str:
     return re.sub(r"^(el|la|los|las|un|una|unos|unas|lo|al|del)\s+", "", s).strip()
 
 
+def _loose_enye(s: str) -> str:
+    return norm_es(s).replace("ñ", "n")
+
+
+def _phonetic_es(raw: str) -> str:
+    s = _loose_enye(raw)
+    if not s:
+        return ""
+    s = re.sub(r"^h+", "", s)
+    s = s.replace("ll", "y")
+    s = re.sub(r"iy([aeo])", r"i\1", s)
+    s = s.replace("v", "b").replace("qu", "k")
+    s = re.sub(r"c([ei])", r"s\1", s)
+    s = s.replace("z", "s").replace("c", "k")
+    s = re.sub(r"(.)\1+", r"\1", s)
+    return s
+
+
+def _clean_spoken_phrases(raw: str, locale: str = "es-ES") -> str:
+    w = norm_es(raw)
+    prefixes = (
+        "la respuesta es ", "la palabra es ", "creo que es ", "creo que ",
+        "yo digo ", "digo ", "respuesta ", "seria ",
+        "es el ", "es la ", "es un ", "es una ", "es ",
+        "the answer is ", "i think it is ", "it is ", "its ",
+    )
+    changed = True
+    while changed:
+        changed = False
+        for p in prefixes:
+            if w.startswith(p):
+                w = w[len(p):].strip()
+                changed = True
+                break
+        stripped = _strip_articles(w, locale)
+        if stripped != w:
+            w = stripped
+            changed = True
+    return w
+
+
+def _is_acoustic_initial_pair(a: str, b: str) -> bool:
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    return any(a in g and b in g for g in ("bpv", "cgkq", "dt", "fzs", "mn"))
+
+
+def _is_smart_answer_match(spoken_raw: str, q: dict, locale: str = "es-ES") -> bool:
+    cleaned = _clean_spoken_phrases(spoken_raw, locale)
+    if not cleaned:
+        return False
+    parts = cleaned.split()
+    compact = "".join(parts)
+    last_word = parts[-1] if parts else ""
+    candidates = []
+    for c in [cleaned, compact, last_word, *(w for w in parts if len(w) >= 4)]:
+        if c and c not in candidates:
+            candidates.append(c)
+
+    targets = [q.get("Answer", "")] + list(q.get("AcceptedVariants") or [])
+    req_letter = norm_es(q.get("Letter", ""))
+    q_mode = str(q.get("Mode") or "StartsWith")
+
+    for t in targets:
+        tn = norm_es(t)
+        if not tn:
+            continue
+        tn_stripped = _strip_articles(tn, locale)
+        for tgt in (tn, tn_stripped) if tn_stripped and tn_stripped != tn else (tn,):
+            tl = _loose_enye(tgt)
+            tp = _phonetic_es(tgt)
+            for c in candidates:
+                if c == tgt or _loose_enye(c) == tl:
+                    return True
+                if len(tgt) >= 4 and (c == tgt + "s" or c + "s" == tgt or c == tgt + "es" or c + "es" == tgt):
+                    return True
+                cp = _phonetic_es(c)
+                if len(cp) >= 4 and cp == tp:
+                    if q_mode == "StartsWith" and req_letter != "ñ" and c[0] != tgt[0]:
+                        allow_bv = tgt[0] in ("b", "v") and c[0] in ("b", "v")
+                        allow_h = tgt[0] == "h" and len(tgt) > 1 and c[0] == tgt[1]
+                        allow_czs = tgt[0] in ("c", "z", "s") and c[0] in ("c", "z", "s")
+                        if not (allow_bv or allow_h or allow_czs):
+                            continue
+                    return True
+                if len(tgt) >= 5 and len(c) >= 4 and _levenshtein(c, tgt) <= 1:
+                    if q_mode == "StartsWith":
+                        if c[0] == tgt[0] or (len(tgt) >= 6 and _is_acoustic_initial_pair(c[0], tgt[0])):
+                            return True
+                    elif not req_letter or req_letter in c:
+                        return True
+                if len(tgt) >= 10 and len(c) >= 9 and _levenshtein(c, tgt) <= 2:
+                    if q_mode != "StartsWith" or c[0] == tgt[0]:
+                        return True
+    return False
+
+
 def evaluate_legacy_transcripts(candidates: list[str], q: dict, locale: str = "es-ES") -> tuple[str, bool, str]:
     primary = str(candidates[0] or "").strip() if candidates else ""
     pass_cmds = {
@@ -1820,31 +1919,9 @@ def evaluate_legacy_transcripts(candidates: list[str], q: dict, locale: str = "e
         if n in hint_cmds:
             return "hint", False, primary
 
-    targets = [q.get("Answer", "")] + list(q.get("AcceptedVariants") or [])
-    norm_targets = []
-    for t in targets:
-        nt = norm_es(t)
-        if nt:
-            norm_targets.append(nt)
-            stripped = _strip_articles(nt, locale)
-            if stripped:
-                norm_targets.append(stripped)
-
     for raw in candidates:
-        nr = norm_es(raw)
-        if not nr:
-            continue
-        variants = [nr, _strip_articles(nr, locale)]
-        for v in variants:
-            if not v:
-                continue
-            for tgt in norm_targets:
-                if v == tgt:
-                    return "answer", True, raw.strip()
-                if len(tgt) >= 5 and _levenshtein(v, tgt) <= 1:
-                    return "answer", True, raw.strip()
-                if len(tgt) >= 4 and (v == tgt + "s" or v + "s" == tgt or v == tgt + "es" or v + "es" == tgt):
-                    return "answer", True, raw.strip()
+        if _is_smart_answer_match(raw, q, locale):
+            return "answer", True, raw.strip()
 
     return "answer", False, primary
 
