@@ -34,13 +34,26 @@ ROSCO_LETTERS = [
     "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "L", "M",
     "N", "Ñ", "O", "P", "Q", "R", "S", "T", "U", "V", "X", "Z",
 ]
+ROSCO_LETTERS_EN = [
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L",
+    "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "Y",
+]
+
+PACK_FILES = {
+    "es": "base_pack_es.json",
+    "en": "en_pack.json",
+    "fr": "fr_pack.json",
+    "de": "de_pack.json",
+    "pt": "pt_pack.json",
+    "it": "it_pack.json",
+}
 
 DIFF_CONFIG = {
     "facil": {"turnTime": 0, "hints": 4},
     "dificil": {"turnTime": 25, "hints": 2},
 }
 
-DEFAULT_THEME = "futbol"
+DEFAULT_THEME = "general"
 CONTAINS_OK = {"Ñ", "Q", "X", "Z", "U"}
 WIKI_WORD_RE = re.compile(r"^[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]{3,14}$")
 
@@ -81,39 +94,62 @@ def question_key(q: dict) -> str:
 
 def load_themes_manifest() -> dict:
     if not MANIFEST_FILE.exists():
-        return {"futbol": {"id": "futbol", "title": "Fútbol", "dataFile": "theme_futbol.json"}}
+        return {"general": {"id": "general", "title": "Cultura General", "dataFile": "base_pack_es.json"}}
     rows = json.loads(MANIFEST_FILE.read_text(encoding="utf-8"))
     return {r["id"]: r for r in rows if r.get("id")}
 
 
 THEMES_MAP = load_themes_manifest()
 THEME_CACHE = {}
+LANG_PACK_CACHE = {}
+
+
+def _short_lang(raw_lang: str) -> str:
+    s = str(raw_lang or "es").strip().lower()[:2]
+    return s if s in PACK_FILES else "es"
+
+
+def load_lang_pool_by_letter(lang_code: str) -> dict:
+    code = _short_lang(lang_code)
+    letters = ROSCO_LETTERS if code == "es" else ROSCO_LETTERS_EN
+    fname = PACK_FILES.get(code, "base_pack_es.json")
+    fpath = DATA_DIR / fname
+    mtime = fpath.stat().st_mtime if fpath.exists() else 0
+    cached = LANG_PACK_CACHE.get(code)
+    if cached and cached["mtime"] == mtime:
+        return cached["by_letter"]
+
+    by_l = {l: [] for l in letters}
+    seen = set()
+
+    def _ingest_rows(rows_list):
+        for q in (rows_list or []):
+            l = str(q.get("Letter") or "").upper()
+            if l in by_l and q.get("Answer") and q.get("Clue"):
+                k = f"{l}|{norm_es(q['Answer'])}"
+                if k not in seen:
+                    seen.add(k)
+                    by_l[l].append(q)
+
+    if fpath.exists():
+        try:
+            _ingest_rows(json.loads(fpath.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    if code == "es":
+        for meta in THEMES_MAP.values():
+            tf = DATA_DIR / meta.get("dataFile", "base_pack_es.json")
+            if tf.exists() and tf != fpath:
+                try:
+                    _ingest_rows(json.loads(tf.read_text(encoding="utf-8")))
+                except Exception:
+                    pass
+    LANG_PACK_CACHE[code] = {"mtime": mtime, "by_letter": by_l}
+    return by_l
 
 
 def load_theme_by_letter(theme_id: str) -> dict:
-    tid = theme_id if theme_id in THEMES_MAP else DEFAULT_THEME
-    fname = THEMES_MAP[tid].get("dataFile", "theme_futbol.json")
-    fpath = DATA_DIR / fname
-    if not fpath.exists():
-        fpath = DATA_FILE
-    mtime = fpath.stat().st_mtime if fpath.exists() else 0
-    cached = THEME_CACHE.get(tid)
-    if cached and cached["mtime"] == mtime:
-        return cached["by_letter"]
-    rows = json.loads(fpath.read_text(encoding="utf-8")) if fpath.exists() else []
-    by_l = {l: [] for l in ROSCO_LETTERS}
-    for q in rows:
-        if q.get("Letter") in by_l:
-            by_l[q["Letter"]].append(q)
-    # Fallback to base_pack_es only if any letter is missing
-    if any(len(by_l[l]) == 0 for l in ROSCO_LETTERS) and DATA_FILE.exists():
-        base_rows = json.loads(DATA_FILE.read_text(encoding="utf-8"))
-        for q in base_rows:
-            l = q.get("Letter")
-            if l in by_l and len(by_l[l]) == 0:
-                by_l[l].append(q)
-    THEME_CACHE[tid] = {"mtime": mtime, "by_letter": by_l, "count": len(rows)}
-    return by_l
+    return load_lang_pool_by_letter("es")
 
 
 def ensure_voice_pack():
@@ -372,8 +408,10 @@ def fetch_unlimited_wiki_questions(theme_id: str, diff: str, exclude_keys: set, 
     return found
 
 
-def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: str = "facil") -> list:
-    by_letter = load_theme_by_letter(theme_id)
+def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: str = "facil", lang: str = "es") -> list:
+    lang_code = _short_lang(lang)
+    letters = ROSCO_LETTERS if lang_code == "es" else ROSCO_LETTERS_EN
+    by_letter = load_lang_pool_by_letter(lang_code)
     voiced = get_voiced_keys()
     chosen = []
     target_diff = "dificil" if diff == "dificil" else "facil"
@@ -403,15 +441,17 @@ def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: 
                 return False
         return True
 
-    for l in ROSCO_LETTERS:
-        pool = by_letter.get(l, [])
+    for l in letters:
+        pool = list(by_letter.get(l, []))
+        random.shuffle(pool)
         fresh = [q for q in pool if can_use(q)]
-        if not fresh:
-            gpool = GLOBAL_BY_LETTER.get(l, [])
+        if not fresh and lang_code == "es":
+            gpool = list(GLOBAL_BY_LETTER.get(l, []))
+            random.shuffle(gpool)
             gvoiced = [q for q in gpool if sanitize_key(q.get("Id", "")) in voiced and can_use(q)]
             fresh = gvoiced if gvoiced else [q for q in gpool if can_use(q)]
         if not fresh:
-            fresh = [q for q in (GLOBAL_BY_LETTER.get(l, []) or pool) if norm_es(q.get("Answer", "")) not in banned_answers]
+            fresh = [q for q in pool if norm_es(q.get("Answer", "")) not in banned_answers]
         if not fresh:
             continue
 
@@ -424,7 +464,7 @@ def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: 
             )
         ]
         diff_pool = fresh_diff if fresh_diff else fresh
-        fresh_voiced = [q for q in diff_pool if sanitize_key(q.get("Id", "")) in voiced]
+        fresh_voiced = [q for q in diff_pool if sanitize_key(q.get("Id", "")) in voiced] if lang_code == "es" else []
         candidates = fresh_voiced if fresh_voiced else diff_pool
         pick = random.choice(candidates)
         banned_answers.add(norm_es(pick.get("Answer", "")))
@@ -473,7 +513,7 @@ def make_player_obj(pid: str, name: str, hints: int, seat: int, avatar: str = "m
 def start_match_in_room(room: dict):
     cfg = DIFF_CONFIG.get(room["diff"], DIFF_CONFIG["facil"])
     excluded = set(room.get("excludedKeys", set()))
-    rosco = build_shared_rosco(excluded, room.get("theme", DEFAULT_THEME), room.get("diff", "facil"))
+    rosco = build_shared_rosco(excluded, room.get("theme", DEFAULT_THEME), room.get("diff", "facil"), room.get("lang", "es"))
     for q in rosco:
         excluded.add(question_key(q))
     room["excludedKeys"] = excluded
@@ -674,11 +714,14 @@ def _pick_tiebreaker_questions(room: dict, round_num: int) -> tuple[list, int, s
             banned_ids.add(str(q["Id"]))
 
     voiced = get_voiced_keys()
-    theme_by_l = load_theme_by_letter(room.get("theme", DEFAULT_THEME))
+    lang_code = _short_lang(room.get("lang", "es"))
+    tb_letters = ROSCO_LETTERS if lang_code == "es" else ROSCO_LETTERS_EN
+    lang_by_l = load_lang_pool_by_letter(lang_code)
     all_candidates = []
     seen_ids = set()
-    for source in (theme_by_l, GLOBAL_BY_LETTER):
-        for l in ROSCO_LETTERS:
+    sources = (lang_by_l, GLOBAL_BY_LETTER) if lang_code == "es" else (lang_by_l,)
+    for source in sources:
+        for l in tb_letters:
             for q in source.get(l, []):
                 qid = str(q.get("Id") or "")
                 na = norm_es(q.get("Answer", ""))
@@ -729,7 +772,7 @@ def _pick_tiebreaker_questions(room: dict, round_num: int) -> tuple[list, int, s
 
     if len(picked) < 2:
         # Ultra-safe fallback if bank is nearly exhausted
-        fallback_pool = [q for l in ROSCO_LETTERS for q in GLOBAL_BY_LETTER.get(l, [])]
+        fallback_pool = [q for l in tb_letters for q in lang_by_l.get(l, [])]
         random.shuffle(fallback_pool)
         for q in fallback_pool:
             if len(picked) >= 2:
@@ -1281,7 +1324,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                 lq = room.get("legacyVoiceQueue") or []
                 chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
                 if not chunks:
-                    room["cond"].wait(timeout=0.5)
+                    room["cond"].wait(timeout=0.25)
                     lq = room.get("legacyVoiceQueue") or []
                     chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
                 last_seq = max((c["seq"] for c in lq), default=since_seq)
@@ -1305,7 +1348,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                 sigs = room.get("rtcSignals") or []
                 pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
                 if not pending:
-                    room["cond"].wait(timeout=0.5)
+                    room["cond"].wait(timeout=0.25)
                     sigs = room.get("rtcSignals") or []
                     pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
                 last_seq = max((s["seq"] for s in sigs), default=since_seq)
@@ -1323,7 +1366,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                     return
                 check_room_lifecycle(room)
                 cond = room["cond"]
-                wait_sec = 0.5 if room.get("status") in ("playing", "countdown", "ready", "finished") else 1.5
+                wait_sec = 0.25 if room.get("status") in ("playing", "countdown", "ready", "finished") else 1.5
                 if room["version"] <= since_v:
                     cond.wait(timeout=wait_sec)
                     check_room_lifecycle(room)
@@ -1369,9 +1412,8 @@ class RosconHandler(BaseHTTPRequestHandler):
             name = str(body.get("name") or "Jugador 1").strip()
             avatar = str(body.get("avatar") or "melchor").strip()
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
-            theme = str(body.get("theme") or DEFAULT_THEME).strip()
-            if theme not in THEMES_MAP:
-                theme = DEFAULT_THEME
+            theme = DEFAULT_THEME
+            lang = _short_lang(body.get("lang") or body.get("langCode") or "es")
             played = set(body.get("playedKeys") or [])
             if not pid:
                 self.send_json({"ok": False, "error": "playerId requerido"}, 400)
@@ -1385,6 +1427,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                     "status": "waiting",
                     "diff": diff,
                     "theme": theme,
+                    "lang": lang,
                     "players": [make_player_obj(pid, name, cfg["hints"], 0, avatar)],
                     "excludedKeys": played,
                     "items": [],
@@ -1444,23 +1487,22 @@ class RosconHandler(BaseHTTPRequestHandler):
             name = str(body.get("name") or "Jugador").strip()
             avatar = str(body.get("avatar") or "melchor").strip()
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
-            theme = str(body.get("theme") or DEFAULT_THEME).strip()
-            if theme not in THEMES_MAP:
-                theme = DEFAULT_THEME
+            theme = DEFAULT_THEME
+            lang = _short_lang(body.get("lang") or body.get("langCode") or "es")
             played = set(body.get("playedKeys") or [])
             if not pid:
                 self.send_json({"ok": False, "error": "playerId requerido"}, 400)
                 return
             with LOCK:
                 purge_stale()
-                # Look for another waiting player with same difficulty & theme
+                # Look for another waiting player with same difficulty & language
                 partner_id = None
                 for other_pid, entry in QUEUE.items():
                     if (
                         other_pid != pid
                         and not entry.get("matchedRoomCode")
                         and entry["diff"] == diff
-                        and entry.get("theme", DEFAULT_THEME) == theme
+                        and entry.get("lang", "es") == lang
                     ):
                         partner_id = other_pid
                         break
@@ -1477,6 +1519,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                         "countdownStartAt": 0.0,
                         "diff": diff,
                         "theme": theme,
+                        "lang": lang,
                         "players": [
                             make_player_obj(partner["playerId"], partner["name"], cfg["hints"], 0, partner.get("avatar", "melchor")),
                             make_player_obj(pid, name, cfg["hints"], 1, avatar),
@@ -1512,6 +1555,7 @@ class RosconHandler(BaseHTTPRequestHandler):
                     "avatar": avatar,
                     "diff": diff,
                     "theme": theme,
+                    "lang": lang,
                     "playedKeys": played,
                     "joinedAt": time.time(),
                     "lastSeen": time.time(),
