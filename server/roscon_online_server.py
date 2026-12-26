@@ -504,6 +504,7 @@ def make_player_obj(pid: str, name: str, hints: int, seat: int, avatar: str = "m
         "wrong": 0,
         "streak": 0,
         "bestStreak": 0,
+        "timeUsedMs": 0,
         "hintsLeft": hints,
         "foundKing": False,
         "foundHaba": False,
@@ -541,6 +542,9 @@ def start_match_in_room(room: dict):
     room["timeLimit"] = cfg["turnTime"]
     room["turnStartedAt"] = time.time()
     room["lap"] = 1
+    room["consecutivePassTurns"] = 0
+    room["winnerSeat"] = -1
+    room["seed"] = f"{int(time.time() * 1000)}_{random.randrange(100000, 999999)}"
     room["status"] = "playing"
     room["readyPlayers"] = set()
     room["firstReadyAt"] = 0.0
@@ -563,6 +567,7 @@ def start_match_in_room(room: dict):
         p["wrong"] = 0
         p["streak"] = 0
         p["bestStreak"] = 0
+        p["timeUsedMs"] = 0
         p["hintsLeft"] = cfg["hints"]
         p["foundKing"] = False
         p["foundHaba"] = False
@@ -660,6 +665,8 @@ def serialize_room(room: dict, viewer_pid: str = "") -> dict:
         "tiebreakerLevelLabel": str(room.get("tiebreakerLevelLabel") or "Nivel 1"),
         "tiebreakerResults": list(room.get("tiebreakerResults") or [None, None]),
         "tiebreakerWinnerSeat": int(room.get("tiebreakerWinnerSeat", -1)),
+        "winnerSeat": int(room.get("winnerSeat", -1)),
+        "seed": str(room.get("seed") or ""),
         "players": [
             {k: v for k, v in p.items() if k != "playerId"}
             for p in room["players"]
@@ -824,10 +831,30 @@ def start_tiebreaker_round(room: dict, round_num: int):
     _load_tiebreaker_slot(room, 0)
 
 
+def compute_match_winner_seat(players: list, has_clock: bool = True) -> int:
+    """Evaluates 1v1 winner by: 1) most correct, 2) fewest wrong, 3) least timeUsedMs (if timed) or highest score."""
+    if len(players) < 2:
+        return 0 if players else -1
+    p0, p1 = players[0], players[1]
+    if has_clock:
+        k0 = (int(p0.get("correct", 0)), -int(p0.get("wrong", 0)), -int(p0.get("timeUsedMs", 0)), int(p0.get("score", 0)))
+        k1 = (int(p1.get("correct", 0)), -int(p1.get("wrong", 0)), -int(p1.get("timeUsedMs", 0)), int(p1.get("score", 0)))
+    else:
+        k0 = (int(p0.get("correct", 0)), -int(p0.get("wrong", 0)), int(p0.get("score", 0)))
+        k1 = (int(p1.get("correct", 0)), -int(p1.get("wrong", 0)), int(p1.get("score", 0)))
+    if k0 > k1:
+        return 0
+    if k1 > k0:
+        return 1
+    return -1
+
+
 def advance_turn_in_room(room: dict, pass_player: bool) -> dict:
     """Advances normal rosco turn. Returns metadata dict (e.g. tiebreakerStarted)."""
     items = room["items"]
     total = len(items)
+    remaining_count = sum(1 for it in items if it.get("status") in ("pending", "passed"))
+    has_pending = any(it.get("status") == "pending" for it in items)
     next_idx = -1
     wrapped = False
     for step in range(1, total + 1):
@@ -836,8 +863,12 @@ def advance_turn_in_room(room: dict, pass_player: bool) -> dict:
             next_idx = idx
             wrapped = (room["currentIndex"] + step) >= total
             break
-    if next_idx == -1:
-        # All 24 rosco questions resolved -> check for tie on correct answers!
+    stalled_all_passed = (
+        remaining_count > 0
+        and not has_pending
+        and int(room.get("consecutivePassTurns", 0)) >= max(2, remaining_count * 2)
+    )
+    if next_idx == -1 or stalled_all_passed:
         if len(room["players"]) >= 2 and room["players"][0]["correct"] == room["players"][1]["correct"]:
             start_tiebreaker_round(room, 1)
             return {
@@ -845,8 +876,9 @@ def advance_turn_in_room(room: dict, pass_player: bool) -> dict:
                 "tiebreakerRound": 1,
                 "tiebreakerLevelLabel": room["tiebreakerLevelLabel"],
             }
+        room["winnerSeat"] = compute_match_winner_seat(room.get("players") or [], has_clock=int(room.get("timeLimit", 0)) > 0)
         room["status"] = "finished"
-        room["finishReason"] = "completed"
+        room["finishReason"] = "completed" if next_idx == -1 else "turns_exhausted"
         return {}
     if wrapped:
         room["lap"] += 1
@@ -1034,6 +1066,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
                 r1 = bool(tb_res[1])
                 if r0 != r1:
                     room["tiebreakerWinnerSeat"] = 0 if r0 else 1
+                    room["winnerSeat"] = room["tiebreakerWinnerSeat"]
                     room["status"] = "finished"
                     room["finishReason"] = "tiebreaker_win"
                 else:
@@ -1065,10 +1098,13 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         return False, f"Acción desconocida: {action}"
 
     # ---- MODO ROSCO NORMAL (1 PREGUNTA POR TURNO: CAMBIA SIEMPRE AL RIVAL) ----
+    turn_elapsed_ms = max(0, int((time.time() - float(room.get("turnStartedAt") or time.time())) * 1000))
     if action in ("pass", "timeout"):
         if item["status"] in ("pending", "passed"):
             item["status"] = "passed"
         actor["streak"] = 0
+        actor["timeUsedMs"] = int(actor.get("timeUsedMs", 0)) + turn_elapsed_ms
+        room["consecutivePassTurns"] = int(room.get("consecutivePassTurns", 0)) + 1
         actor_idx = room["currentPlayerIndex"]
         prev_idx = room["currentIndex"]
         adv_meta = advance_turn_in_room(room, pass_player=True)
@@ -1097,6 +1133,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         pts = 0
         actor_idx = room["currentPlayerIndex"]
         prev_idx = room["currentIndex"]
+        actor["timeUsedMs"] = int(actor.get("timeUsedMs", 0)) + turn_elapsed_ms
+        room["consecutivePassTurns"] = 0
 
         if is_correct:
             item["status"] = "correct"
