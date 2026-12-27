@@ -1420,6 +1420,18 @@ class RosconHandler(BaseHTTPRequestHandler):
                     self.send_json({"ok": True, "changed": True, "room": serialize_room(room, pid)})
             return
 
+        if path in ("/privacidad", "/privacidad/", "/privacy", "/privacy-policy", "/privacy_policy.html"):
+            priv_file = BASE_DIR / "store_kit" / "privacy_policy.html"
+            if priv_file.exists():
+                data = priv_file.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "public, max-age=300")
+                self.end_headers()
+                self.wfile.write(data)
+                return
+
         # API-only mode: never serve the legacy web game or static assets
         if path == "/" or path == "/health":
             self.send_json({
