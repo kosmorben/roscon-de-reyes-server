@@ -828,20 +828,21 @@ def start_tiebreaker_round(room: dict, round_num: int):
     room["tiebreakerLevelLabel"] = level_label
     room["tiebreakerQueue"] = tb_items
     room["tiebreakerResults"] = [None, None]
+    room["timeLimit"] = 15
     _load_tiebreaker_slot(room, 0)
 
 
 def compute_match_winner_seat(players: list, has_clock: bool = True) -> int:
-    """Evaluates 1v1 winner by: 1) most correct, 2) fewest wrong, 3) least timeUsedMs (if timed) or highest score."""
+    """Evaluates 1v1 winner by: 1) most score, 2) most correct, 3) fewest wrong, 4) least timeUsedMs (if timed)."""
     if len(players) < 2:
         return 0 if players else -1
     p0, p1 = players[0], players[1]
     if has_clock:
-        k0 = (int(p0.get("correct", 0)), -int(p0.get("wrong", 0)), -int(p0.get("timeUsedMs", 0)), int(p0.get("score", 0)))
-        k1 = (int(p1.get("correct", 0)), -int(p1.get("wrong", 0)), -int(p1.get("timeUsedMs", 0)), int(p1.get("score", 0)))
+        k0 = (int(p0.get("score", 0)), int(p0.get("correct", 0)), -int(p0.get("wrong", 0)), -int(p0.get("timeUsedMs", 0)))
+        k1 = (int(p1.get("score", 0)), int(p1.get("correct", 0)), -int(p1.get("wrong", 0)), -int(p1.get("timeUsedMs", 0)))
     else:
-        k0 = (int(p0.get("correct", 0)), -int(p0.get("wrong", 0)), int(p0.get("score", 0)))
-        k1 = (int(p1.get("correct", 0)), -int(p1.get("wrong", 0)), int(p1.get("score", 0)))
+        k0 = (int(p0.get("score", 0)), int(p0.get("correct", 0)), -int(p0.get("wrong", 0)))
+        k1 = (int(p1.get("score", 0)), int(p1.get("correct", 0)), -int(p1.get("wrong", 0)))
     if k0 > k1:
         return 0
     if k1 > k0:
@@ -869,7 +870,7 @@ def advance_turn_in_room(room: dict, pass_player: bool) -> dict:
         and int(room.get("consecutivePassTurns", 0)) >= max(2, remaining_count * 2)
     )
     if next_idx == -1 or stalled_all_passed:
-        if len(room["players"]) >= 2 and room["players"][0]["correct"] == room["players"][1]["correct"]:
+        if len(room["players"]) >= 2 and int(room["players"][0].get("score", 0)) == int(room["players"][1].get("score", 0)):
             start_tiebreaker_round(room, 1)
             return {
                 "tiebreakerStarted": True,
@@ -1040,7 +1041,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
                 actor["correct"] += 1
                 actor["streak"] += 1
                 actor["bestStreak"] = max(actor["bestStreak"], actor["streak"])
-                pts = 150
+                pts = 1
                 actor["score"] += pts
                 ev_type = "correct"
             else:
@@ -1142,20 +1143,21 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             actor["correct"] += 1
             actor["streak"] += 1
             actor["bestStreak"] = max(actor["bestStreak"], actor["streak"])
-            base_pts = max(40, 100 - max(0, len(item["revealed"]) - 1) * 20) + min(125, (actor["streak"] - 1) * 25)
             streak_mult = 5 if actor["streak"] >= 10 else (3 if actor["streak"] >= 5 else (2 if actor["streak"] >= 3 else 1))
-            pts = base_pts * streak_mult
+            pts = 1 * streak_mult
             if room["currentIndex"] == room["prizeIndex"] and not room["prizeFound"]:
                 room["prizeFound"] = True
                 actor["foundKing"] = True
-                pts += 500
+                pts += 3
                 surprise = "king"
             elif room["currentIndex"] == room["habaIndex"] and not room["habaFound"]:
                 room["habaFound"] = True
                 actor["foundHaba"] = True
-                pts = max(0, pts - 75)
+                actor["score"] = max(0, actor["score"] + pts - 3)
+                pts = max(0, pts - 3)
                 surprise = "haba"
-            actor["score"] += pts
+            if surprise != "haba":
+                actor["score"] += pts
             # Regla 1 pregunta por turno: cambia siempre al rival aunque acierte
             adv_meta = advance_turn_in_room(room, pass_player=True)
             ev_type = "correct"
@@ -1167,7 +1169,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             if room["currentIndex"] == room["habaIndex"] and not room["habaFound"]:
                 room["habaFound"] = True
                 actor["foundHaba"] = True
-                actor["score"] = max(0, actor["score"] - 75)
+                actor["score"] = max(0, actor["score"] - 3)
                 surprise = "haba"
             adv_meta = advance_turn_in_room(room, pass_player=True)
             ev_type = "wrong"
