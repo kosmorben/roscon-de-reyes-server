@@ -49,31 +49,31 @@ PACK_FILES = {
 }
 
 DIFF_CONFIG = {
-    "facil": {"turnTime": 0, "hints": 4},
+    "facil": {"turnTime": 0, "hints": 6},
     "dificil": {"turnTime": 25, "hints": 2},
     "subita": {"turnTime": 10, "hints": 0},
 }
 
 
-def verify_spoken_match(spoken_raw: str, q: dict) -> bool:
-    sn = norm_es(spoken_raw)
-    if not sn:
-        return False
-    compact = sn.replace(" ", "")
-    parts = [w for w in sn.split(" ") if w]
-    last_w = parts[-1] if parts else ""
-    cands = {sn, compact, last_w, *[w for w in parts if len(w) >= 3]} - {""}
-    targets = [q.get("Answer", ""), *(q.get("AcceptedVariants") or [])]
-    for tgt in targets:
-        tn = norm_es(tgt)
-        if not tn:
-            continue
-        for c in cands:
-            if c == tn:
-                return True
-            if len(tn) >= 4 and (c == tn + "s" or c == tn + "es" or tn == c + "s" or tn == c + "es"):
-                return True
-    return False
+def verify_spoken_match(spoken_raw: str, q: dict, locale: str = "es-ES") -> bool:
+    return _is_smart_answer_match(spoken_raw, q, locale)
+
+
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        return int(val)
+    except Exception:
+        return default
+
+
+def _sanitize_played_keys(raw) -> set:
+    if not isinstance(raw, list):
+        return set()
+    out = set()
+    for item in raw[:10000]:
+        if isinstance(item, str) and item:
+            out.add(item[:120])
+    return out
 
 DEFAULT_THEME = "general"
 CONTAINS_OK = {"Ñ", "Q", "X", "Z", "U"}
@@ -133,9 +133,12 @@ def _short_lang(raw_lang: str) -> str:
 
 def load_lang_pool_by_letter(lang_code: str) -> dict:
     code = _short_lang(lang_code)
-    letters = ROSCO_LETTERS if code == "es" else ROSCO_LETTERS_EN
     fname = PACK_FILES.get(code, "base_pack_es.json")
     fpath = DATA_DIR / fname
+    if not fpath.exists() and code != "es" and DATA_FILE.exists():
+        code = "es"
+        fpath = DATA_FILE
+    letters = ROSCO_LETTERS if code == "es" else ROSCO_LETTERS_EN
     mtime = fpath.stat().st_mtime if fpath.exists() else 0
     cached = LANG_PACK_CACHE.get(code)
     if cached and cached["mtime"] == mtime:
@@ -242,9 +245,12 @@ def get_today_es() -> str:
 
 def save_daily_boards():
     try:
-        # Keep recent 14 days so file stays tiny
-        keys = sorted(DAILY_BOARDS.keys())[-14:]
-        trimmed = {k: DAILY_BOARDS[k] for k in keys}
+        # Keep recent 14 days in RAM and on disk so memory & file stay tiny
+        keep = set(sorted(DAILY_BOARDS.keys())[-14:])
+        for k in list(DAILY_BOARDS.keys()):
+            if k not in keep:
+                del DAILY_BOARDS[k]
+        trimmed = {k: DAILY_BOARDS[k] for k in sorted(keep)}
         DAILY_SCORES_FILE.write_text(json.dumps(trimmed, ensure_ascii=False), encoding="utf-8")
     except Exception:
         pass
@@ -332,7 +338,13 @@ def build_daily_challenge(date_str: str) -> dict:
     }
 
 
+_VOICED_KEYS_CACHE = None
+
+
 def get_voiced_keys() -> set:
+    global _VOICED_KEYS_CACHE
+    if _VOICED_KEYS_CACHE is not None:
+        return _VOICED_KEYS_CACHE
     keys = set()
     if VOICE_DIR.exists():
         for p in VOICE_DIR.iterdir():
@@ -345,6 +357,7 @@ def get_voiced_keys() -> set:
                 keys.update(json.loads(vk_file.read_text(encoding="utf-8")))
             except Exception:
                 pass
+    _VOICED_KEYS_CACHE = keys
     return keys
 
 
@@ -571,8 +584,8 @@ def start_match_in_room(room: dict):
     room["readyPlayers"] = set()
     room["firstReadyAt"] = 0.0
     room["countdownStartAt"] = 0.0
-    room["rtcSignals"] = []
-    room["rtcSeq"] = 0
+    room.setdefault("rtcSignals", [])
+    room.setdefault("rtcSeq", 0)
     room["legacyVoiceQueue"] = []
     room["legacyVoiceSeq"] = 0
     room["tiebreakerActive"] = False
@@ -902,6 +915,8 @@ def advance_turn_in_room(room: dict, pass_player: bool) -> dict:
         room["winnerSeat"] = compute_match_winner_seat(room.get("players") or [], has_clock=int(room.get("timeLimit", 0)) > 0)
         room["status"] = "finished"
         room["finishReason"] = "completed" if next_idx == -1 else "turns_exhausted"
+        room["legacyVoiceQueue"] = []
+        room["rtcSignals"] = []
         return {}
     if wrapped:
         room["lap"] += 1
@@ -970,15 +985,20 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         return True, "ok"
 
     if action == "leave":
-        if room["status"] in ("finished", "ready", "countdown"):
+        if room["status"] in ("waiting", "finished", "ready", "countdown"):
+            was_waiting = room["status"] == "waiting"
             room["status"] = "rematch_cancelled" if room["status"] == "finished" else "cancelled"
-            room["finishReason"] = "rematch_declined"
+            room["finishReason"] = "host_left" if was_waiting else "rematch_declined"
             room["readyPlayers"] = set()
             room["firstReadyAt"] = 0.0
             room["countdownStartAt"] = 0.0
+            room["legacyVoiceQueue"] = []
+            room["rtcSignals"] = []
             room["version"] += 1
             room["updatedAt"] = time.time()
             room["cond"].notify_all()
+            if was_waiting:
+                ROOMS.pop(room["code"], None)
         return True, "ok"
 
     if room["status"] != "playing":
@@ -987,6 +1007,10 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     if action == "finish":
         room["status"] = "finished"
         room["finishReason"] = "abandoned"
+        if len(room["players"]) == 2:
+            room["winnerSeat"] = 1 - seat
+        room["legacyVoiceQueue"] = []
+        room["rtcSignals"] = []
         room["eventSeq"] += 1
         room["lastEvent"] = {
             "seq": room["eventSeq"],
@@ -1001,6 +1025,9 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         room["updatedAt"] = time.time()
         return True, "ok"
 
+    if not room.get("items") or not (0 <= int(room.get("currentIndex", -1)) < len(room["items"])):
+        return False, "Rosco no inicializado."
+
     # Turn-protected actions
     if seat != room["currentPlayerIndex"]:
         # Allow timeout claim only if turn clock genuinely expired
@@ -1013,11 +1040,12 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     actor = room["players"][room["currentPlayerIndex"]]
     item = room["items"][room["currentIndex"]]
     letter = item["q"]["Letter"]
+    room_locale = resolve_speech_locale(room.get("lang") or "es")
 
     if action == "select":
         if room.get("tiebreakerActive"):
             return False, "En desempate no se puede cambiar de letra."
-        idx = int(payload.get("index", -1))
+        idx = _safe_int(payload.get("index"), -1)
         if 0 <= idx < len(room["items"]) and room["items"][idx]["status"] in ("pending", "passed"):
             room["currentIndex"] = idx
             room["version"] += 1
@@ -1054,6 +1082,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
         if action in ("pass", "timeout", "answer"):
             is_correct = bool(payload.get("correct", False)) if action == "answer" else False
             spoken_text = str(payload.get("spokenText") or "").strip()[:80]
+            if action == "answer" and is_correct and not verify_spoken_match(spoken_text, item["q"], room_locale):
+                is_correct = False
             actor_idx = room["currentPlayerIndex"]
             prev_idx = room["currentIndex"]
             pts = 0
@@ -1092,6 +1122,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
                     room["winnerSeat"] = room["tiebreakerWinnerSeat"]
                     room["status"] = "finished"
                     room["finishReason"] = "tiebreaker_win"
+                    room["legacyVoiceQueue"] = []
+                    room["rtcSignals"] = []
                 else:
                     # Siguen empatados -> siguiente ronda subiendo nivel
                     start_tiebreaker_round(room, cur_round + 1)
@@ -1152,12 +1184,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     if action == "answer":
         is_correct = bool(payload.get("correct", False))
         spoken_text = str(payload.get("spokenText") or "").strip()[:80]
-        if spoken_text and not verify_spoken_match(spoken_text, item["q"]):
-            # If server doesn't recognize exact/plural match, only accept if client wasn't obviously spoofed
-            tn_ans = norm_es(item["q"].get("Answer", ""))
-            sn_raw = norm_es(spoken_text)
-            if not tn_ans or not sn_raw or (tn_ans not in sn_raw and sn_raw not in tn_ans and len(sn_raw) < 4):
-                is_correct = False
+        if is_correct and not verify_spoken_match(spoken_text, item["q"], room_locale):
+            is_correct = False
         surprise = "none"
         pts = 0
         actor_idx = room["currentPlayerIndex"]
@@ -1176,6 +1204,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             if room["currentIndex"] == room["prizeIndex"] and not room["prizeFound"]:
                 room["prizeFound"] = True
                 actor["foundKing"] = True
+                if room.get("diff") != "subita":
+                    actor["hintsLeft"] = int(actor.get("hintsLeft", 0)) + 1
                 pts += 3
                 surprise = "king"
             elif room["currentIndex"] == room["habaIndex"] and not room["habaFound"]:
@@ -1252,6 +1282,13 @@ MIME_TYPES = {
 class RosconHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.settimeout(20.0)
+        except Exception:
+            pass
+
     def log_message(self, fmt, *args):
         # Compact access log for API routes only
         if args and "/api/" in str(args[0]) and "/state?" not in str(args[0]) and "/status?" not in str(args[0]):
@@ -1273,11 +1310,14 @@ class RosconHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def read_json(self) -> dict:
-        length = int(self.headers.get("Content-Length", "0") or "0")
-        raw = self.rfile.read(length) if length > 0 else b"{}"
+    def read_json(self, max_bytes: int = 262144) -> dict:
+        length = _safe_int(self.headers.get("Content-Length", "0"), 0)
+        if length <= 0 or length > max_bytes:
+            return {}
+        raw = self.rfile.read(length)
         try:
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
+            return parsed if isinstance(parsed, dict) else {}
         except Exception:
             return {}
 
@@ -1335,13 +1375,14 @@ class RosconHandler(BaseHTTPRequestHandler):
         if path == "/api/health":
             with LOCK:
                 purge_stale()
-                self.send_json({
+                payload_out = {
                     "ok": True,
                     "questions": len(ALL_QUESTIONS),
                     "voiced": len(get_voiced_keys()),
                     "rooms": len(ROOMS),
                     "queued": sum(1 for q in QUEUE.values() if not q.get("matchedRoomCode")),
-                })
+                }
+            self.send_json(payload_out)
             return
 
         if path == "/api/daily":
@@ -1368,86 +1409,93 @@ class RosconHandler(BaseHTTPRequestHandler):
             with LOCK:
                 entry = QUEUE.get(pid)
                 if not entry:
-                    self.send_json({"ok": True, "status": "idle"})
-                    return
-                entry["lastSeen"] = time.time()
-                code = entry.get("matchedRoomCode")
-                if code and code in ROOMS:
-                    room = ROOMS[code]
-                    del QUEUE[pid]
-                    self.send_json({"ok": True, "status": "matched", "room": serialize_room(room, pid)})
-                    return
-                waiting_count = sum(1 for q in QUEUE.values() if not q.get("matchedRoomCode"))
-                self.send_json({"ok": True, "status": "waiting", "waitingCount": waiting_count})
+                    resp_obj = {"ok": True, "status": "idle"}
+                else:
+                    entry["lastSeen"] = time.time()
+                    code = entry.get("matchedRoomCode")
+                    if code and code in ROOMS:
+                        room = ROOMS[code]
+                        del QUEUE[pid]
+                        resp_obj = {"ok": True, "status": "matched", "room": serialize_room(room, pid)}
+                    else:
+                        waiting_count = sum(1 for q in QUEUE.values() if not q.get("matchedRoomCode"))
+                        resp_obj = {"ok": True, "status": "waiting", "waitingCount": waiting_count}
+            self.send_json(resp_obj)
             return
 
         if path == "/api/room/legacy_voice":
             code = (qs.get("code") or [""])[0].upper().strip()
             pid = (qs.get("playerId") or [""])[0]
-            since_seq = int((qs.get("since") or ["0"])[0])
+            since_seq = _safe_int((qs.get("since") or ["0"])[0], 0)
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room:
-                    self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
-                    return
-                my_seat = -1
-                for i, p in enumerate(room["players"]):
-                    if p["playerId"] == pid:
-                        my_seat = i
-                        break
-                lq = room.get("legacyVoiceQueue") or []
-                chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
-                if not chunks:
-                    room["cond"].wait(timeout=0.25)
+                    resp_obj, resp_status = {"ok": False, "error": "Sala no encontrada."}, 404
+                else:
+                    my_seat = -1
+                    for i, p in enumerate(room["players"]):
+                        if p["playerId"] == pid:
+                            my_seat = i
+                            break
                     lq = room.get("legacyVoiceQueue") or []
                     chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
-                last_seq = max((c["seq"] for c in lq), default=since_seq)
-                self.send_json({"ok": True, "chunks": chunks, "lastSeq": last_seq})
+                    if not chunks:
+                        room["cond"].wait(timeout=0.25)
+                        lq = room.get("legacyVoiceQueue") or []
+                        chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
+                    last_seq = max((c["seq"] for c in lq), default=since_seq)
+                    resp_obj = {"ok": True, "chunks": chunks, "lastSeq": last_seq}
+            self.send_json(resp_obj, resp_status)
             return
 
         if path == "/api/room/rtc":
             code = (qs.get("code") or [""])[0].upper().strip()
             pid = (qs.get("playerId") or [""])[0]
-            since_seq = int((qs.get("since") or ["0"])[0])
+            since_seq = _safe_int((qs.get("since") or ["0"])[0], 0)
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room:
-                    self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
-                    return
-                my_seat = -1
-                for i, p in enumerate(room["players"]):
-                    if p["playerId"] == pid:
-                        my_seat = i
-                        break
-                sigs = room.get("rtcSignals") or []
-                pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
-                if not pending:
-                    room["cond"].wait(timeout=0.25)
+                    resp_obj, resp_status = {"ok": False, "error": "Sala no encontrada."}, 404
+                else:
+                    my_seat = -1
+                    for i, p in enumerate(room["players"]):
+                        if p["playerId"] == pid:
+                            my_seat = i
+                            break
                     sigs = room.get("rtcSignals") or []
                     pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
-                last_seq = max((s["seq"] for s in sigs), default=since_seq)
-                self.send_json({"ok": True, "signals": pending, "lastSeq": last_seq})
+                    if not pending:
+                        room["cond"].wait(timeout=0.25)
+                        sigs = room.get("rtcSignals") or []
+                        pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
+                    last_seq = max((s["seq"] for s in sigs), default=since_seq)
+                    resp_obj = {"ok": True, "signals": pending, "lastSeq": last_seq}
+            self.send_json(resp_obj, resp_status)
             return
 
         if path == "/api/room/state":
             code = (qs.get("code") or [""])[0].upper().strip()
             pid = (qs.get("playerId") or [""])[0]
-            since_v = int((qs.get("v") or ["-1"])[0])
+            since_v = _safe_int((qs.get("v") or ["-1"])[0], -1)
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room:
-                    self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
-                    return
-                check_room_lifecycle(room)
-                cond = room["cond"]
-                wait_sec = 0.25 if room.get("status") in ("playing", "countdown", "ready", "finished") else 1.5
-                if room["version"] <= since_v:
-                    cond.wait(timeout=wait_sec)
-                    check_room_lifecycle(room)
-                if room["version"] <= since_v:
-                    self.send_json({"ok": True, "changed": False, "version": room["version"]})
+                    resp_obj, resp_status = {"ok": False, "error": "Sala no encontrada."}, 404
                 else:
-                    self.send_json({"ok": True, "changed": True, "room": serialize_room(room, pid)})
+                    check_room_lifecycle(room)
+                    cond = room["cond"]
+                    wait_sec = 0.25 if room.get("status") in ("playing", "countdown", "ready", "finished") else 1.5
+                    if room["version"] <= since_v:
+                        cond.wait(timeout=wait_sec)
+                        check_room_lifecycle(room)
+                    if room["version"] <= since_v:
+                        resp_obj = {"ok": True, "changed": False, "version": room["version"]}
+                    else:
+                        resp_obj = {"ok": True, "changed": True, "room": serialize_room(room, pid)}
+            self.send_json(resp_obj, resp_status)
             return
 
         if path in ("/privacidad", "/privacidad/", "/privacy", "/privacy-policy", "/privacy_policy.html"):
@@ -1480,15 +1528,16 @@ class RosconHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
-        body = self.read_json()
+        max_len = 2097152 if path == "/api/room/legacy_turn_audio" else 262144
+        body = self.read_json(max_bytes=max_len)
 
         if path == "/api/questions/more":
             theme = str(body.get("theme") or DEFAULT_THEME).strip()
             if theme not in THEMES_MAP:
                 theme = DEFAULT_THEME
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
-            exclude = set(body.get("excludeKeys") or [])
-            count = min(60, max(12, int(body.get("count") or 36)))
+            exclude = _sanitize_played_keys(body.get("excludeKeys"))
+            count = min(60, max(12, _safe_int(body.get("count"), 36)))
             qs = fetch_unlimited_wiki_questions(theme, diff, exclude, count)
             self.send_json({"ok": True, "theme": theme, "diff": diff, "questions": qs})
             return
@@ -1500,7 +1549,7 @@ class RosconHandler(BaseHTTPRequestHandler):
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
             theme = DEFAULT_THEME
             lang = _short_lang(body.get("lang") or body.get("langCode") or "es")
-            played = set(body.get("playedKeys") or [])
+            played = _sanitize_played_keys(body.get("playedKeys"))
             if not pid:
                 self.send_json({"ok": False, "error": "playerId requerido"}, 400)
                 return
@@ -1534,38 +1583,42 @@ class RosconHandler(BaseHTTPRequestHandler):
                     "cond": threading.Condition(LOCK),
                 }
                 ROOMS[code] = room
-                self.send_json({"ok": True, "room": serialize_room(room, pid)})
+                room_snap = serialize_room(room, pid)
+            self.send_json({"ok": True, "room": room_snap})
             return
 
         if path == "/api/room/join":
             code = str(body.get("roomCode") or "").upper().strip()
             pid = str(body.get("playerId") or "").strip()
             name = str(body.get("name") or "Jugador 2").strip()
-            played = set(body.get("playedKeys") or [])
+            played = _sanitize_played_keys(body.get("playedKeys"))
+            if not pid:
+                self.send_json({"ok": False, "error": "playerId requerido"}, 400)
+                return
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room:
-                    self.send_json({"ok": False, "error": "Código de sala no encontrado."}, 404)
-                    return
-                # Rejoin if already in room
-                for p in room["players"]:
-                    if p["playerId"] == pid:
-                        self.send_json({"ok": True, "room": serialize_room(room, pid)})
-                        return
-                if len(room["players"]) >= 2:
-                    self.send_json({"ok": False, "error": "Esta sala ya está llena."}, 409)
-                    return
-                cfg = DIFF_CONFIG.get(room["diff"], DIFF_CONFIG["facil"])
-                room["players"].append(make_player_obj(pid, name, cfg["hints"], 1, str(body.get("avatar") or "melchor").strip()))
-                room["excludedKeys"].update(played)
-                room["status"] = "ready"
-                room["readyPlayers"] = set()
-                room["firstReadyAt"] = 0.0
-                room["countdownStartAt"] = 0.0
-                room["version"] += 1
-                room["updatedAt"] = time.time()
-                room["cond"].notify_all()
-                self.send_json({"ok": True, "room": serialize_room(room, pid)})
+                    resp_obj, resp_status = {"ok": False, "error": "Código de sala no encontrado."}, 404
+                else:
+                    already_in = any(p["playerId"] == pid for p in room["players"])
+                    if already_in:
+                        resp_obj = {"ok": True, "room": serialize_room(room, pid)}
+                    elif room.get("status") != "waiting" or len(room["players"]) >= 2:
+                        resp_obj, resp_status = {"ok": False, "error": "Esta sala ya está llena o cerrada."}, 409
+                    else:
+                        cfg = DIFF_CONFIG.get(room["diff"], DIFF_CONFIG["facil"])
+                        room["players"].append(make_player_obj(pid, name, cfg["hints"], 1, str(body.get("avatar") or "melchor").strip()))
+                        room["excludedKeys"].update(played)
+                        room["status"] = "ready"
+                        room["readyPlayers"] = set()
+                        room["firstReadyAt"] = 0.0
+                        room["countdownStartAt"] = 0.0
+                        room["version"] += 1
+                        room["updatedAt"] = time.time()
+                        room["cond"].notify_all()
+                        resp_obj = {"ok": True, "room": serialize_room(room, pid)}
+            self.send_json(resp_obj, resp_status)
             return
 
         if path == "/api/matchmake":
@@ -1575,7 +1628,7 @@ class RosconHandler(BaseHTTPRequestHandler):
             diff = body.get("diff") if body.get("diff") in DIFF_CONFIG else "facil"
             theme = DEFAULT_THEME
             lang = _short_lang(body.get("lang") or body.get("langCode") or "es")
-            played = set(body.get("playedKeys") or [])
+            played = _sanitize_played_keys(body.get("playedKeys"))
             if not pid:
                 self.send_json({"ok": False, "error": "playerId requerido"}, 400)
                 return
@@ -1632,22 +1685,22 @@ class RosconHandler(BaseHTTPRequestHandler):
                     partner["matchedRoomCode"] = code
                     if pid in QUEUE:
                         del QUEUE[pid]
-                    self.send_json({"ok": True, "status": "matched", "room": serialize_room(room, pid)})
-                    return
-
-                QUEUE[pid] = {
-                    "playerId": pid,
-                    "name": name,
-                    "avatar": avatar,
-                    "diff": diff,
-                    "theme": theme,
-                    "lang": lang,
-                    "playedKeys": played,
-                    "joinedAt": time.time(),
-                    "lastSeen": time.time(),
-                    "matchedRoomCode": None,
-                }
-                self.send_json({"ok": True, "status": "waiting"})
+                    resp_obj = {"ok": True, "status": "matched", "room": serialize_room(room, pid)}
+                else:
+                    QUEUE[pid] = {
+                        "playerId": pid,
+                        "name": name,
+                        "avatar": avatar,
+                        "diff": diff,
+                        "theme": theme,
+                        "lang": lang,
+                        "playedKeys": played,
+                        "joinedAt": time.time(),
+                        "lastSeen": time.time(),
+                        "matchedRoomCode": None,
+                    }
+                    resp_obj = {"ok": True, "status": "waiting"}
+            self.send_json(resp_obj)
             return
 
         if path == "/api/matchmake/cancel":
@@ -1672,27 +1725,31 @@ class RosconHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": "Base64 inválido."}, 400)
                 return
 
+            pre_err = None
             with LOCK:
                 room = ROOMS.get(code)
                 if not room or room.get("status") != "playing":
-                    self.send_json({"ok": False, "error": "Sala no activa."}, 404)
-                    return
-                seat = -1
-                for i, p in enumerate(room["players"]):
-                    if p["playerId"] == pid:
-                        seat = i
-                        break
-                if seat < 0 or seat != room["currentPlayerIndex"]:
-                    self.send_json({"ok": False, "error": "No es tu turno."}, 403)
-                    return
-                # 1) Entregar el WAV al rival inmediatamente para reproducirlo en su altavoz
-                lq = room.setdefault("legacyVoiceQueue", [])
-                lseq = int(room.get("legacyVoiceSeq", 0)) + 1
-                room["legacyVoiceSeq"] = lseq
-                lq.append({"seq": lseq, "seat": seat, "b64": b64, "fmt": "wav"})
-                if len(lq) > 20:
-                    del lq[:-20]
-                room["cond"].notify_all()
+                    pre_err = ({"ok": False, "error": "Sala no activa."}, 404)
+                else:
+                    seat = -1
+                    for i, p in enumerate(room["players"]):
+                        if p["playerId"] == pid:
+                            seat = i
+                            break
+                    if seat < 0 or seat != room["currentPlayerIndex"]:
+                        pre_err = ({"ok": False, "error": "No es tu turno."}, 403)
+                    else:
+                        # 1) Entregar el WAV al rival inmediatamente para reproducirlo en su altavoz
+                        lq = room.setdefault("legacyVoiceQueue", [])
+                        lseq = int(room.get("legacyVoiceSeq", 0)) + 1
+                        room["legacyVoiceSeq"] = lseq
+                        lq.append({"seq": lseq, "seat": seat, "b64": b64, "fmt": "wav"})
+                        if len(lq) > 20:
+                            del lq[:-20]
+                        room["cond"].notify_all()
+            if pre_err is not None:
+                self.send_json(pre_err[0], pre_err[1])
+                return
 
             # 2) Transcribir en el idioma activo de la partida (es-ES, en-US, fr-FR, de-DE, pt-PT, it-IT)
             candidates = transcribe_wav_bytes(wav_bytes, lang=locale)
@@ -1700,32 +1757,33 @@ class RosconHandler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "transcript": "", "lang": locale, "outcome": "empty"})
                 return
 
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room or room.get("status") != "playing":
-                    self.send_json({"ok": False, "error": "Sala no activa."}, 404)
-                    return
-                if seat != room["currentPlayerIndex"]:
-                    self.send_json({"ok": True, "transcript": candidates[0], "lang": locale, "outcome": "stale", "room": serialize_room(room, pid)})
-                    return
-                cur_item = room["items"][room["currentIndex"]]
-                action_kind, is_correct, primary_text = evaluate_legacy_transcripts(candidates, cur_item["q"], locale)
-                if action_kind == "pass":
-                    ok, msg = apply_room_action(room, pid, "pass", {})
-                    outcome = "pass"
-                elif action_kind == "hint":
-                    ok, msg = apply_room_action(room, pid, "hint", {})
-                    outcome = "hint"
+                    resp_obj, resp_status = {"ok": False, "error": "Sala no activa."}, 404
+                elif seat != room["currentPlayerIndex"]:
+                    resp_obj = {"ok": True, "transcript": candidates[0], "lang": locale, "outcome": "stale", "room": serialize_room(room, pid)}
                 else:
-                    ok, msg = apply_room_action(room, pid, "answer", {"correct": is_correct, "spokenText": primary_text})
-                    outcome = "correct" if is_correct else "wrong"
-                room["cond"].notify_all()
-                self.send_json({
-                    "ok": ok,
-                    "transcript": primary_text,
-                    "outcome": outcome,
-                    "room": serialize_room(room, pid),
-                })
+                    cur_item = room["items"][room["currentIndex"]]
+                    action_kind, is_correct, primary_text = evaluate_legacy_transcripts(candidates, cur_item["q"], locale)
+                    if action_kind == "pass":
+                        ok, msg = apply_room_action(room, pid, "pass", {})
+                        outcome = "pass"
+                    elif action_kind == "hint":
+                        ok, msg = apply_room_action(room, pid, "hint", {})
+                        outcome = "hint"
+                    else:
+                        ok, msg = apply_room_action(room, pid, "answer", {"correct": is_correct, "spokenText": primary_text})
+                        outcome = "correct" if is_correct else "wrong"
+                    room["cond"].notify_all()
+                    resp_obj = {
+                        "ok": ok,
+                        "transcript": primary_text,
+                        "outcome": outcome,
+                        "room": serialize_room(room, pid),
+                    }
+            self.send_json(resp_obj, resp_status)
             return
 
         if path == "/api/room/rtc":
@@ -1736,45 +1794,50 @@ class RosconHandler(BaseHTTPRequestHandler):
             if not code or not pid or sig_type not in ("offer", "answer", "ice") or payload is None:
                 self.send_json({"ok": False, "error": "Señal WebRTC incompleta."}, 400)
                 return
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room or room.get("status") not in ("ready", "countdown", "playing"):
-                    self.send_json({"ok": False, "error": "Sala no activa."}, 404)
-                    return
-                seat = -1
-                for i, p in enumerate(room["players"]):
-                    if p["playerId"] == pid:
-                        seat = i
-                        break
-                if seat < 0:
-                    self.send_json({"ok": False, "error": "No perteneces a esta sala."}, 403)
-                    return
-                sigs = room.setdefault("rtcSignals", [])
-                sseq = int(room.get("rtcSeq", 0)) + 1
-                room["rtcSeq"] = sseq
-                sigs.append({"seq": sseq, "seat": seat, "type": sig_type, "payload": payload})
-                if len(sigs) > 120:
-                    del sigs[:-120]
-                room["cond"].notify_all()
-                self.send_json({"ok": True, "seq": sseq})
+                    resp_obj, resp_status = {"ok": False, "error": "Sala no activa."}, 404
+                else:
+                    seat = -1
+                    for i, p in enumerate(room["players"]):
+                        if p["playerId"] == pid:
+                            seat = i
+                            break
+                    if seat < 0:
+                        resp_obj, resp_status = {"ok": False, "error": "No perteneces a esta sala."}, 403
+                    else:
+                        sigs = room.setdefault("rtcSignals", [])
+                        sseq = int(room.get("rtcSeq", 0)) + 1
+                        room["rtcSeq"] = sseq
+                        sigs.append({"seq": sseq, "seat": seat, "type": sig_type, "payload": payload})
+                        if len(sigs) > 120:
+                            del sigs[:-120]
+                        room["cond"].notify_all()
+                        resp_obj = {"ok": True, "seq": sseq}
+            self.send_json(resp_obj, resp_status)
             return
 
         if path == "/api/room/action":
             code = str(body.get("roomCode") or "").upper().strip()
             pid = str(body.get("playerId") or "").strip()
             action = str(body.get("action") or "").strip()
-            payload = body.get("payload") or {}
+            raw_payload = body.get("payload")
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
+            resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
                 if not room:
-                    self.send_json({"ok": False, "error": "Sala no encontrada."}, 404)
-                    return
-                ok, msg = apply_room_action(room, pid, action, payload)
-                if not ok:
-                    self.send_json({"ok": False, "error": msg}, 400)
-                    return
-                room["cond"].notify_all()
-                self.send_json({"ok": True, "room": serialize_room(room, pid)})
+                    resp_obj, resp_status = {"ok": False, "error": "Sala no encontrada."}, 404
+                else:
+                    ok, msg = apply_room_action(room, pid, action, payload)
+                    if not ok:
+                        resp_obj, resp_status = {"ok": False, "error": msg}, 400
+                    else:
+                        room["cond"].notify_all()
+                        resp_obj = {"ok": True, "room": serialize_room(room, pid)}
+            self.send_json(resp_obj, resp_status)
             return
 
         if path == "/api/daily/submit":
@@ -1787,9 +1850,9 @@ class RosconHandler(BaseHTTPRequestHandler):
             if not pid:
                 self.send_json({"ok": False, "error": "playerId requerido"}, 400)
                 return
-            correct = max(0, min(24, int(body.get("correct") or 0)))
-            score = max(0, min(15000, int(body.get("score") or 0)))
-            elapsed = max(1, min(3600, int(body.get("elapsedSec") or 180)))
+            correct = max(0, min(24, _safe_int(body.get("correct"), 0)))
+            score = max(0, min(15000, _safe_int(body.get("score"), 0)))
+            elapsed = max(1, min(3600, _safe_int(body.get("elapsedSec"), 180)))
             found_king = bool(body.get("foundKing"))
 
             with LOCK:
@@ -1882,7 +1945,10 @@ def _phonetic_es(raw: str) -> str:
     s = _loose_enye(raw)
     if not s:
         return ""
-    s = re.sub(r"^h+", "", s)
+    s = re.sub(r"^cz", "s", s)
+    s = re.sub(r"^ts", "s", s)
+    s = re.sub(r"(^|[^c])h", r"\1", s)
+    s = re.sub(r"g([ei])", r"j\1", s)
     s = s.replace("ll", "y")
     s = re.sub(r"iy([aeo])", r"i\1", s)
     s = s.replace("v", "b").replace("qu", "k")
@@ -1931,11 +1997,18 @@ def _is_smart_answer_match(spoken_raw: str, q: dict, locale: str = "es-ES") -> b
     compact = "".join(parts)
     last_word = parts[-1] if parts else ""
     candidates = []
-    for c in [cleaned, compact, last_word, *(w for w in parts if len(w) >= 4)]:
+    for c in [cleaned, compact, last_word, *(w for w in parts if len(w) >= 3)]:
         if c and c not in candidates:
             candidates.append(c)
 
-    targets = [q.get("Answer", "")] + list(q.get("AcceptedVariants") or [])
+    raw_variants = q.get("AcceptedVariants")
+    if isinstance(raw_variants, list):
+        variants = [str(v) for v in raw_variants if v]
+    elif isinstance(raw_variants, str) and raw_variants.strip():
+        variants = [raw_variants.strip()]
+    else:
+        variants = []
+    targets = [str(q.get("Answer", ""))] + variants
     req_letter = norm_es(q.get("Letter", ""))
     q_mode = str(q.get("Mode") or "StartsWith")
 
@@ -1943,6 +2016,8 @@ def _is_smart_answer_match(spoken_raw: str, q: dict, locale: str = "es-ES") -> b
         tn = norm_es(t)
         if not tn:
             continue
+        if tn == "haba" and any(c in ("aba", "ava", "hava", "haba") for c in candidates):
+            return True
         tn_stripped = _strip_articles(tn, locale)
         for tgt in (tn, tn_stripped) if tn_stripped and tn_stripped != tn else (tn,):
             tl = _loose_enye(tgt)
@@ -1950,20 +2025,27 @@ def _is_smart_answer_match(spoken_raw: str, q: dict, locale: str = "es-ES") -> b
             for c in candidates:
                 if c == tgt or _loose_enye(c) == tl:
                     return True
-                if len(tgt) >= 4 and (c == tgt + "s" or c + "s" == tgt or c == tgt + "es" or c + "es" == tgt):
+                if len(tgt) >= 4 and (
+                    c == tgt + "s" or c + "s" == tgt or c == tgt + "es" or c + "es" == tgt
+                    or (tgt.endswith("z") and c == tgt[:-1] + "ces")
+                    or (c.endswith("z") and tgt == c[:-1] + "ces")
+                ):
                     return True
                 cp = _phonetic_es(c)
-                if len(cp) >= 4 and cp == tp:
+                if len(cp) >= 3 and cp == tp:
                     if q_mode == "StartsWith" and req_letter != "ñ" and c[0] != tgt[0]:
                         allow_bv = tgt[0] in ("b", "v") and c[0] in ("b", "v")
-                        allow_h = tgt[0] == "h" and len(tgt) > 1 and c[0] == tgt[1]
+                        allow_h = (tgt[0] == "h" and len(tgt) > 1 and c[0] == tgt[1]) or (c[0] == "h" and len(c) > 1 and tgt[0] == c[1])
                         allow_czs = tgt[0] in ("c", "z", "s") and c[0] in ("c", "z", "s")
-                        if not (allow_bv or allow_h or allow_czs):
+                        allow_lly = (tgt.startswith("ll") and c[0] == "y") or (c.startswith("ll") and tgt[0] == "y")
+                        allow_qkc = tgt[0] in ("q", "k", "c") and c[0] in ("q", "k", "c")
+                        allow_gj = (tgt[0] == "g" and c[0] == "j" and len(tgt) > 1 and tgt[1] in "ei") or (c[0] == "g" and tgt[0] == "j" and len(c) > 1 and c[1] in "ei")
+                        if not (allow_bv or allow_h or allow_czs or allow_lly or allow_qkc or allow_gj):
                             continue
                     return True
-                if len(tgt) >= 5 and len(c) >= 4 and _levenshtein(c, tgt) <= 1:
+                if len(tgt) >= 8 and len(c) >= 7 and _levenshtein(c, tgt) <= 1:
                     if q_mode == "StartsWith":
-                        if c[0] == tgt[0] or (len(tgt) >= 6 and _is_acoustic_initial_pair(c[0], tgt[0])):
+                        if c[0] == tgt[0] or (len(tgt) >= 9 and _is_acoustic_initial_pair(c[0], tgt[0])):
                             return True
                     elif not req_letter or req_letter in c:
                         return True
@@ -1975,33 +2057,34 @@ def _is_smart_answer_match(spoken_raw: str, q: dict, locale: str = "es-ES") -> b
 
 def evaluate_legacy_transcripts(candidates: list[str], q: dict, locale: str = "es-ES") -> tuple[str, bool, str]:
     primary = str(candidates[0] or "").strip() if candidates else ""
-    pass_cmds = {
-        "paso", "pasar", "siguiente", "pasa", "paso palabra", "pasapalabra",
-        "pass", "pas", "paz", "past", "path", "passed", "skip", "next", "i pass", "pass word",
-        "passe", "passer", "suivant", "je passe", "mot suivant",
-        "weiter", "uberspringen", "nachstes", "ich passe",
-        "passar", "proximo", "pular", "passo palavra",
-        "passa", "avanti", "salta", "prossimo", "passo parola",
-    }
-    hint_cmds = {
-        "pista", "ayuda", "dame una pista", "comodin",
-        "hint", "clue", "help", "give me a hint",
-        "indice", "aide", "donne moi un indice",
-        "tipp", "hinweis", "hilfe", "gib mir einen tipp",
-        "dica", "ajuda", "da me uma dica",
-        "indizio", "aiuto", "dammi un indizio", "suggerimento",
-    }
-
-    for raw in candidates:
-        n = norm_es(raw)
-        if n in pass_cmds or n.startswith("paso ") or "paso palabra" in n:
-            return "pass", False, primary
-        if n in hint_cmds:
-            return "hint", False, primary
-
     for raw in candidates:
         if _is_smart_answer_match(raw, q, locale):
             return "answer", True, raw.strip()
+
+    short_lang = locale.split("-", 1)[0].lower()
+    pass_by_lang = {
+        "es": {"paso", "pasar", "siguiente", "pasa", "paso palabra", "pasapalabra"},
+        "en": {"pass", "pas", "paz", "past", "path", "passed", "skip", "next", "i pass", "pass word"},
+        "fr": {"passe", "passer", "suivant", "je passe", "mot suivant"},
+        "de": {"weiter", "passe", "uberspringen", "nachstes", "ich passe"},
+        "pt": {"passo", "passar", "proximo", "pular", "passo palavra"},
+        "it": {"passo", "passa", "avanti", "salta", "prossimo", "passo parola"},
+    }
+    hint_by_lang = {
+        "es": {"pista", "ayuda", "dame una pista", "comodin"},
+        "en": {"hint", "clue", "help", "give me a hint"},
+        "fr": {"indice", "aide", "donne moi un indice"},
+        "de": {"tipp", "hinweis", "hilfe", "gib mir einen tipp"},
+        "pt": {"dica", "ajuda", "da me uma dica"},
+        "it": {"indizio", "aiuto", "dammi un indizio", "suggerimento"},
+    }
+    pass_cmds = pass_by_lang.get(short_lang, pass_by_lang["es"])
+    hint_cmds = hint_by_lang.get(short_lang, hint_by_lang["es"])
+    n0 = norm_es(primary)
+    if n0 in pass_cmds or (short_lang == "es" and (n0.startswith("paso ") or "paso palabra" in n0)):
+        return "pass", False, primary
+    if n0 in hint_cmds:
+        return "hint", False, primary
 
     return "answer", False, primary
 
@@ -2076,10 +2159,16 @@ def transcribe_wav_bytes(wav_bytes: bytes, lang: str = "es-ES") -> list[str]:
     return []
 
 
+class RosconServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+    allow_reuse_address = True
+
+
 def main():
     port = int(os.environ.get("PORT", "8765"))
     host = os.environ.get("HOST", "0.0.0.0")
-    server = ThreadingHTTPServer((host, port), RosconHandler)
+    server = RosconServer((host, port), RosconHandler)
     print(f"Roscon de Reyes Online 1v1 Server listening on http://{host}:{port}", flush=True)
     print(f"Loaded {len(ALL_QUESTIONS)} unique questions | {len(get_voiced_keys())} Fenrir voice clips", flush=True)
     try:
