@@ -128,7 +128,9 @@ LANG_PACK_CACHE = {}
 
 def _short_lang(raw_lang: str) -> str:
     s = str(raw_lang or "es").strip().lower()[:2]
-    return s if s in PACK_FILES else "es"
+    if s in PACK_FILES and (DATA_DIR / PACK_FILES[s]).exists():
+        return s
+    return "es"
 
 
 def load_lang_pool_by_letter(lang_code: str) -> dict:
@@ -445,10 +447,11 @@ def fetch_unlimited_wiki_questions(theme_id: str, diff: str, exclude_keys: set, 
 
 def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: str = "facil", lang: str = "es") -> list:
     lang_code = _short_lang(lang)
-    letters = ROSCO_LETTERS if lang_code == "es" else ROSCO_LETTERS_EN
     by_letter = load_lang_pool_by_letter(lang_code)
+    letters = list(by_letter.keys())
     voiced = get_voiced_keys()
     chosen = []
+    chosen_answers = set()
     target_diff = "dificil" if diff == "dificil" else "facil"
 
     banned_answers = set()
@@ -486,7 +489,7 @@ def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: 
             gvoiced = [q for q in gpool if sanitize_key(q.get("Id", "")) in voiced and can_use(q)]
             fresh = gvoiced if gvoiced else [q for q in gpool if can_use(q)]
         if not fresh:
-            fresh = [q for q in pool if norm_es(q.get("Answer", "")) not in banned_answers]
+            fresh = [q for q in pool if norm_es(q.get("Answer", "")) not in chosen_answers] or pool
         if not fresh:
             continue
 
@@ -502,7 +505,10 @@ def build_shared_rosco(excluded_keys: set, theme_id: str = DEFAULT_THEME, diff: 
         fresh_voiced = [q for q in diff_pool if sanitize_key(q.get("Id", "")) in voiced] if lang_code == "es" else []
         candidates = fresh_voiced if fresh_voiced else diff_pool
         pick = random.choice(candidates)
-        banned_answers.add(norm_es(pick.get("Answer", "")))
+        pick_ans = norm_es(pick.get("Answer", ""))
+        if pick_ans:
+            banned_answers.add(pick_ans)
+            chosen_answers.add(pick_ans)
         if pick.get("Id"):
             banned_ids.add(str(pick["Id"]))
         for v in (pick.get("AcceptedVariants") or []):
@@ -706,7 +712,10 @@ def serialize_room(room: dict, viewer_pid: str = "") -> dict:
             {k: v for k, v in p.items() if k != "playerId"}
             for p in room["players"]
         ],
-        "items": room["items"],
+        "items": [
+            {**it, "revealed": list(it.get("revealed") or [])}
+            for it in room["items"]
+        ],
         "currentIndex": room["currentIndex"],
         "currentPlayerIndex": room["currentPlayerIndex"],
         "timeLimit": room["timeLimit"],
@@ -717,7 +726,7 @@ def serialize_room(room: dict, viewer_pid: str = "") -> dict:
         "prizeFound": room["prizeFound"],
         "habaFound": room["habaFound"],
         "finishReason": room["finishReason"],
-        "lastEvent": room["lastEvent"],
+        "lastEvent": dict(room["lastEvent"]) if isinstance(room.get("lastEvent"), dict) else None,
     }
 
 
@@ -757,8 +766,8 @@ def _pick_tiebreaker_questions(room: dict, round_num: int) -> tuple[list, int, s
 
     voiced = get_voiced_keys()
     lang_code = _short_lang(room.get("lang", "es"))
-    tb_letters = ROSCO_LETTERS if lang_code == "es" else ROSCO_LETTERS_EN
     lang_by_l = load_lang_pool_by_letter(lang_code)
+    tb_letters = list(lang_by_l.keys())
     all_candidates = []
     seen_ids = set()
     sources = (lang_by_l, GLOBAL_BY_LETTER) if lang_code == "es" else (lang_by_l,)
@@ -966,6 +975,8 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
             return False, "Falta el segundo jugador."
         if room["status"] in ("cancelled", "rematch_cancelled"):
             return False, "La revancha fue cancelada."
+        if room.get("finishReason") == "abandoned_left":
+            return False, "El rival abandonó la sala."
         if room["status"] in ("finished", "ready"):
             ready_set = room.setdefault("readyPlayers", set())
             if seat not in ready_set:
@@ -987,8 +998,9 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     if action == "leave":
         if room["status"] in ("waiting", "finished", "ready", "countdown"):
             was_waiting = room["status"] == "waiting"
-            room["status"] = "rematch_cancelled" if room["status"] == "finished" else "cancelled"
-            room["finishReason"] = "host_left" if was_waiting else "rematch_declined"
+            was_finished = room["status"] == "finished"
+            room["status"] = "rematch_cancelled" if was_finished else "cancelled"
+            room["finishReason"] = "host_left" if was_waiting else ("rematch_declined" if was_finished else "rival_left")
             room["readyPlayers"] = set()
             room["firstReadyAt"] = 0.0
             room["countdownStartAt"] = 0.0
@@ -1006,7 +1018,7 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
 
     if action == "finish":
         room["status"] = "finished"
-        room["finishReason"] = "abandoned"
+        room["finishReason"] = "abandoned_left" if payload.get("leftRoom") else "abandoned"
         if len(room["players"]) == 2:
             room["winnerSeat"] = 1 - seat
         room["legacyVoiceQueue"] = []
@@ -1312,9 +1324,15 @@ class RosconHandler(BaseHTTPRequestHandler):
 
     def read_json(self, max_bytes: int = 262144) -> dict:
         length = _safe_int(self.headers.get("Content-Length", "0"), 0)
-        if length <= 0 or length > max_bytes:
+        if length <= 0:
+            return {}
+        if length > max_bytes:
+            self.close_connection = True
             return {}
         raw = self.rfile.read(length)
+        if len(raw) < length:
+            self.close_connection = True
+            return {}
         try:
             parsed = json.loads(raw.decode("utf-8"))
             return parsed if isinstance(parsed, dict) else {}
@@ -1438,14 +1456,17 @@ class RosconHandler(BaseHTTPRequestHandler):
                         if p["playerId"] == pid:
                             my_seat = i
                             break
-                    lq = room.get("legacyVoiceQueue") or []
-                    chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
-                    if not chunks:
-                        room["cond"].wait(timeout=0.25)
+                    if my_seat < 0:
+                        resp_obj, resp_status = {"ok": False, "error": "No perteneces a esta sala."}, 403
+                    else:
                         lq = room.get("legacyVoiceQueue") or []
                         chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
-                    last_seq = max((c["seq"] for c in lq), default=since_seq)
-                    resp_obj = {"ok": True, "chunks": chunks, "lastSeq": last_seq}
+                        if not chunks:
+                            room["cond"].wait(timeout=0.25)
+                            lq = room.get("legacyVoiceQueue") or []
+                            chunks = [c for c in lq if c["seq"] > since_seq and c["seat"] != my_seat]
+                        last_seq = max((c["seq"] for c in lq), default=since_seq)
+                        resp_obj = {"ok": True, "chunks": chunks, "lastSeq": last_seq}
             self.send_json(resp_obj, resp_status)
             return
 
@@ -1464,14 +1485,17 @@ class RosconHandler(BaseHTTPRequestHandler):
                         if p["playerId"] == pid:
                             my_seat = i
                             break
-                    sigs = room.get("rtcSignals") or []
-                    pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
-                    if not pending:
-                        room["cond"].wait(timeout=0.25)
+                    if my_seat < 0:
+                        resp_obj, resp_status = {"ok": False, "error": "No perteneces a esta sala."}, 403
+                    else:
                         sigs = room.get("rtcSignals") or []
                         pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
-                    last_seq = max((s["seq"] for s in sigs), default=since_seq)
-                    resp_obj = {"ok": True, "signals": pending, "lastSeq": last_seq}
+                        if not pending:
+                            room["cond"].wait(timeout=0.25)
+                            sigs = room.get("rtcSignals") or []
+                            pending = [s for s in sigs if s["seq"] > since_seq and s["seat"] != my_seat]
+                        last_seq = max((s["seq"] for s in sigs), default=since_seq)
+                        resp_obj = {"ok": True, "signals": pending, "lastSeq": last_seq}
             self.send_json(resp_obj, resp_status)
             return
 
@@ -1706,7 +1730,12 @@ class RosconHandler(BaseHTTPRequestHandler):
         if path == "/api/matchmake/cancel":
             pid = str(body.get("playerId") or "").strip()
             with LOCK:
-                QUEUE.pop(pid, None)
+                entry = QUEUE.pop(pid, None)
+                code = entry.get("matchedRoomCode") if isinstance(entry, dict) else None
+                if code and code in ROOMS and ROOMS[code].get("status") in ("waiting", "ready", "countdown"):
+                    room_ref = ROOMS[code]
+                    apply_room_action(room_ref, pid, "leave", {})
+                    room_ref["cond"].notify_all()
             self.send_json({"ok": True})
             return
 
@@ -1726,6 +1755,8 @@ class RosconHandler(BaseHTTPRequestHandler):
                 return
 
             pre_err = None
+            expected_idx = -1
+            expected_seq = -1
             with LOCK:
                 room = ROOMS.get(code)
                 if not room or room.get("status") != "playing":
@@ -1739,6 +1770,8 @@ class RosconHandler(BaseHTTPRequestHandler):
                     if seat < 0 or seat != room["currentPlayerIndex"]:
                         pre_err = ({"ok": False, "error": "No es tu turno."}, 403)
                     else:
+                        expected_idx = int(room.get("currentIndex", -1))
+                        expected_seq = int(room.get("eventSeq", 0))
                         # 1) Entregar el WAV al rival inmediatamente para reproducirlo en su altavoz
                         lq = room.setdefault("legacyVoiceQueue", [])
                         lseq = int(room.get("legacyVoiceSeq", 0)) + 1
@@ -1760,12 +1793,18 @@ class RosconHandler(BaseHTTPRequestHandler):
             resp_status = 200
             with LOCK:
                 room = ROOMS.get(code)
+                items_list = room.get("items") or [] if room else []
                 if not room or room.get("status") != "playing":
                     resp_obj, resp_status = {"ok": False, "error": "Sala no activa."}, 404
-                elif seat != room["currentPlayerIndex"]:
+                elif (
+                    seat != room["currentPlayerIndex"]
+                    or int(room.get("currentIndex", -1)) != expected_idx
+                    or int(room.get("eventSeq", 0)) != expected_seq
+                    or not (0 <= expected_idx < len(items_list))
+                ):
                     resp_obj = {"ok": True, "transcript": candidates[0], "lang": locale, "outcome": "stale", "room": serialize_room(room, pid)}
                 else:
-                    cur_item = room["items"][room["currentIndex"]]
+                    cur_item = items_list[expected_idx]
                     action_kind, is_correct, primary_text = evaluate_legacy_transcripts(candidates, cur_item["q"], locale)
                     if action_kind == "pass":
                         ok, msg = apply_room_action(room, pid, "pass", {})
