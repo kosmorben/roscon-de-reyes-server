@@ -51,7 +51,29 @@ PACK_FILES = {
 DIFF_CONFIG = {
     "facil": {"turnTime": 0, "hints": 4},
     "dificil": {"turnTime": 25, "hints": 2},
+    "subita": {"turnTime": 10, "hints": 0},
 }
+
+
+def verify_spoken_match(spoken_raw: str, q: dict) -> bool:
+    sn = norm_es(spoken_raw)
+    if not sn:
+        return False
+    compact = sn.replace(" ", "")
+    parts = [w for w in sn.split(" ") if w]
+    last_w = parts[-1] if parts else ""
+    cands = {sn, compact, last_w, *[w for w in parts if len(w) >= 3]} - {""}
+    targets = [q.get("Answer", ""), *(q.get("AcceptedVariants") or [])]
+    for tgt in targets:
+        tn = norm_es(tgt)
+        if not tn:
+            continue
+        for c in cands:
+            if c == tn:
+                return True
+            if len(tn) >= 4 and (c == tn + "s" or c == tn + "es" or tn == c + "s" or tn == c + "es"):
+                return True
+    return False
 
 DEFAULT_THEME = "general"
 CONTAINS_OK = {"Ñ", "Q", "X", "Z", "U"}
@@ -302,7 +324,7 @@ def build_daily_challenge(date_str: str) -> dict:
     haba_idx = rng_day.randrange(len(items)) if len(items) <= 1 else (prize_idx + 1 + rng_day.randrange(len(items) - 1)) % len(items)
     return {
         "date": date_str,
-        "timeLimit": 180,
+        "timeLimit": 240,
         "hints": 3,
         "prizeIndex": prize_idx,
         "habaIndex": haba_idx,
@@ -1130,6 +1152,12 @@ def apply_room_action(room: dict, player_id: str, action: str, payload: dict) ->
     if action == "answer":
         is_correct = bool(payload.get("correct", False))
         spoken_text = str(payload.get("spokenText") or "").strip()[:80]
+        if spoken_text and not verify_spoken_match(spoken_text, item["q"]):
+            # If server doesn't recognize exact/plural match, only accept if client wasn't obviously spoofed
+            tn_ans = norm_es(item["q"].get("Answer", ""))
+            sn_raw = norm_es(spoken_text)
+            if not tn_ans or not sn_raw or (tn_ans not in sn_raw and sn_raw not in tn_ans and len(sn_raw) < 4):
+                is_correct = False
         surprise = "none"
         pts = 0
         actor_idx = room["currentPlayerIndex"]
